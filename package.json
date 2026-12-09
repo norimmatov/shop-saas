@@ -1,0 +1,21 @@
+{
+  "name": "telegram-mini-app-saas",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Multi-Tenant Telegram Mini App Store Builder SaaS Platform",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:backend": "npm run dev --workspace=backend",
+    "dev:frontend": "npm run dev --workspace=frontend",
+    "build:backend": "npm run build --workspace=backend",
+    "build:frontend": "npm run build --workspace=frontend",
+    "db:migrate": "npm --workspace=backend run migrate"
+  },
+  "devDependencies": {
+    "dotenv": "^16.4.5",
+    "pg": "^8.11.3"
+  }
+}
