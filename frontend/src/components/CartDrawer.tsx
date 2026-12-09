@@ -35,7 +35,7 @@ export const CartDrawer: React.FC = () => {
   const formatPrice = (cents: number, currency = 'UZS') => {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: currency || 'UZS',
+      currency: 'UZS',
     }).format(cents / 100);
   };
 
@@ -101,7 +101,7 @@ export const CartDrawer: React.FC = () => {
                 <div className="w-12 h-12 bg-green-100 text-green-600 rounded-full flex items-center justify-center mx-auto mb-3 text-xl font-bold">✓</div>
                 <h3 className="font-bold text-gray-900 text-base mb-1">Buyurtmangiz qabul qilindi!</h3>
                 <p className="text-xs text-gray-600 mb-3">Buyurtma raqami: <span className="font-mono font-semibold text-gray-900">{order.order_number}</span></p>
-                <p className="text-sm font-bold text-green-700 mb-5">Jami: {formatPrice(order.total_cents, order.currency)}</p>
+                <p className="text-sm font-bold text-green-700 mb-5">Jami: {formatPrice(order.total_cents, 'UZS')}</p>
                 <button
                   onClick={() => { setOrder(null); setIsCartOpen(false); }}
                   className="px-5 py-2.5 bg-green-600 text-white rounded-xl text-xs font-medium hover:bg-green-700 transition"

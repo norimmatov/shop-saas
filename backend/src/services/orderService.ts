@@ -251,7 +251,7 @@ export const createOrder = async (tenantId: string, payload: CreateOrderPayload)
     // Insert order
     const { rows: orderRows } = await client.query(
       `INSERT INTO orders (tenant_id, user_id, order_number, status, total_cents, currency, customer_note)
-       VALUES ($1, $2, $3, 'pending', $4, 'USD', $5) RETURNING *`,
+       VALUES ($1, $2, $3, 'pending', $4, 'UZS', $5) RETURNING *`,
       [tenantId, user_id || '11111111-1111-4111-8111-111111111111', orderNumber, totalCents, customer_note]
     );
 
