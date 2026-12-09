@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Store, ShieldCheck } from 'lucide-react';
+import { Store, ShieldCheck, ShoppingBag } from 'lucide-react';
 import { Product, Tenant } from './types';
 import { fetchProducts, fetchTenantInfo, getActiveTenantId } from './services/apiClient';
 import { CartProvider, useCart } from './context/CartContext';
@@ -91,6 +91,7 @@ const StorefrontMain: React.FC = () => {
           onClick={() => setIsCartOpen(true)}
           className="relative bg-gray-100 hover:bg-gray-200 p-2.5 rounded-xl transition flex items-center space-x-2 text-gray-700"
         >
+          <ShoppingBag className="w-5 h-5" />
           <span className="sr-only">Open Cart</span>
           {totalItems > 0 && (
             <span className="absolute -top-1.5 -right-1.5 bg-blue-600 text-white text-[11px] font-bold w-5 h-5 rounded-full flex items-center justify-center shadow-md animate-bounce">

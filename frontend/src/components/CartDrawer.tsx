@@ -32,7 +32,7 @@ export const CartDrawer: React.FC = () => {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
-  const formatPrice = (cents: number, currency = 'UZS') => {
+  const formatPrice = (cents: number, _currency = 'UZS') => {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
       currency: 'UZS',
