@@ -22,15 +22,15 @@ export const Catalog: React.FC<CatalogProps> = ({
   searchQuery,
   setSearchQuery,
   loading,
-  error
+  error,
 }) => {
   const { addToCart, cart } = useCart();
 
-  const formatPrice = (cents: number, currency = 'USD') => {
+  const formatPrice = (cents: number, currency = 'UZS') => {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: currency || 'USD',
-    }).format(cents / 100);
+      currency: currency || 'UZS',
+    }).format((Number(cents) || 0) / 100);
   };
 
   return (
@@ -45,14 +45,14 @@ export const Catalog: React.FC<CatalogProps> = ({
             type="text"
             placeholder="Search products..."
             value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
+            onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
           />
         </div>
 
         {/* Category Chips */}
-        <div className="flex space-x-2 overflow-x-auto pb-1 scrollbar-none">
-          {categories.map(cat => (
+        <div className="flex space-x-2 overflow-x-auto pb-1">
+          {categories.map((cat) => (
             <button
               key={cat}
               onClick={() => setSelectedCategory(cat)}
@@ -72,7 +72,7 @@ export const Catalog: React.FC<CatalogProps> = ({
       <div className="p-4">
         {loading ? (
           <div className="flex flex-col items-center justify-center py-20 text-gray-400">
-            <div className="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin mb-3"></div>
+            <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mb-3" />
             <p className="text-sm">Loading catalog...</p>
           </div>
         ) : error ? (
@@ -82,7 +82,7 @@ export const Catalog: React.FC<CatalogProps> = ({
             <p className="text-xs text-red-600 mb-4">{error}</p>
             <button
               onClick={() => window.location.reload()}
-              className="px-4 py-2 bg-red-600 text-white rounded-xl text-xs font-medium hover:bg-red-750 transition"
+              className="px-4 py-2 bg-red-600 text-white rounded-xl text-xs font-medium hover:bg-red-700 transition"
             >
               Retry Connection
             </button>
@@ -95,9 +95,11 @@ export const Catalog: React.FC<CatalogProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3 sm:gap-4">
-            {products.map(product => {
-              const inCartItem = cart.find(item => item.product_id === product.id);
+            {products.map((product) => {
+              const inCartItem = cart.find((item) => item.product_id === product.id);
               const qtyInCart = inCartItem ? inCartItem.quantity : 0;
+              const isOutOfStock = product.stock_quantity <= 0;
+              const isMaxReached = qtyInCart >= product.stock_quantity;
 
               return (
                 <div
@@ -117,7 +119,7 @@ export const Catalog: React.FC<CatalogProps> = ({
                           <Package className="w-10 h-10" />
                         </div>
                       )}
-                      {product.stock_quantity <= 0 && (
+                      {isOutOfStock && (
                         <div className="absolute inset-0 bg-black/40 backdrop-blur-[2px] flex items-center justify-center">
                           <span className="bg-white/90 text-gray-800 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase tracking-wider">
                             Out of Stock
@@ -152,14 +154,14 @@ export const Catalog: React.FC<CatalogProps> = ({
                     </div>
                     <button
                       onClick={() => addToCart(product)}
-                      disabled={product.stock_quantity <= 0}
+                      disabled={isOutOfStock || isMaxReached}
                       className={`px-3 py-1.5 rounded-xl text-xs font-medium transition ${
-                        product.stock_quantity <= 0
+                        isOutOfStock || isMaxReached
                           ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
                           : 'bg-blue-600 text-white hover:bg-blue-700 active:scale-95 shadow-sm shadow-blue-500/20'
                       }`}
                     >
-                      {qtyInCart > 0 ? '+ Add More' : 'Add'}
+                      {isOutOfStock ? 'Out' : isMaxReached ? 'Max' : qtyInCart > 0 ? '+ Add More' : 'Add'}
                     </button>
                   </div>
                 </div>
