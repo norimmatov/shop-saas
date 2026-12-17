@@ -1,84 +1,107 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Product, Tenant } from '../types';
 import { fetchProducts, fetchTenantInfo, getActiveTenantId } from '../services/apiClient';
 import { useCart } from '../context/CartContext';
 import { Catalog } from './Catalog';
 import { CartDrawer } from './CartDrawer';
 
-export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (m: 'storefront' | 'admin') => void }> = ({ mode, setMode }) => {
-  const [tenantId] = useState<string>(getActiveTenantId());
+export const AdminDashboard: React.FC<{
+  mode: 'storefront' | 'admin';
+  setMode: (m: 'storefront' | 'admin') => void;
+}> = ({ mode, setMode }) => {
+  const [tenantId, setTenantId] = useState<string>(getActiveTenantId());
   const [tenant, setTenant] = useState<Tenant | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
+  const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showCreateTenant, setShowCreateTenant] = useState(false);
-  const [newTenant, setNewTenant] = useState<{ name: string; slug: string; owner_telegram_id: string; plan?: string }>({
+  const [newTenant, setNewTenant] = useState<{
+    name: string;
+    slug: string;
+    owner_telegram_id: string;
+    plan: 'free' | 'pro' | 'enterprise';
+  }>({
     name: '',
     slug: '',
-    owner_telegram_id: ''
+    owner_telegram_id: '',
+    plan: 'free',
   });
   const [showImportModal, setShowImportModal] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
 
   const { totalItems, subtotalCents, setIsCartOpen } = useCart();
 
-  useEffect(() => {
-    const loadData = async () => {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const tenantData = await fetchTenantInfo(tenantId);
-        setTenant(tenantData);
-        if (mode === 'admin') {
-          const productData = await fetchProducts(undefined, searchQuery);
-          setProducts(productData);
-        }
-      } catch (err: any) {
-        console.error('Failed to load admin data:', err);
-        setError(err.message || 'Failed to connect to store backend');
-      } finally {
-        setIsLoading(false);
-      }
-    };
-    loadData();
-  }, [tenantId, mode, searchQuery]);
-
-  const handleCreateTenant = () => {
-    setShowCreateTenant(true);
+  const loadStoreAndProducts = async (activeTenantId: string, query: string, category: string) => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const [tenantData, productData] = await Promise.all([
+        fetchTenantInfo(activeTenantId),
+        fetchProducts(category !== 'All' ? category : undefined, query || undefined),
+      ]);
+      setTenant(tenantData);
+      setProducts(Array.isArray(productData) ? productData : []);
+    } catch (err: any) {
+      console.error('Failed to load store data:', err);
+      setError(err?.message || 'Failed to connect to store backend');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
+  useEffect(() => {
+    void loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
+  }, [tenantId, mode, searchQuery, selectedCategory]);
+
+  const categories = useMemo(() => {
+    const unique = new Set<string>(['All']);
+    for (const p of products) {
+      unique.add(p.category || 'General');
+    }
+    return Array.from(unique);
+  }, [products]);
+
   const handleSaveTenant = async () => {
-    if (!newTenant.name || !newTenant.slug || !newTenant.owner_telegram_id) {
+    if (!newTenant.name.trim() || !newTenant.slug.trim() || !newTenant.owner_telegram_id.trim()) {
       setError('All fields are required: name, slug, owner_telegram_id');
       return;
     }
+
     setIsLoading(true);
+    setError(null);
     try {
-      const result = await fetch('/api/v1/tenants', {
+      const response = await fetch('/api/v1/tenants', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Tenant-ID': tenantId,
         },
         body: JSON.stringify({
-          name: newTenant.name,
-          slug: newTenant.slug,
-          owner_telegram_id: newTenant.owner_telegram_id,
+          name: newTenant.name.trim(),
+          slug: newTenant.slug.trim().toLowerCase(),
+          owner_telegram_id: newTenant.owner_telegram_id.trim(),
           plan: newTenant.plan || 'free',
-          settings_json: {}
+          settings_json: {},
         }),
       });
-      const data = await result.json();
-      if (result.ok) {
-        setShowCreateTenant(false);
-        setNewTenant({ name: '', slug: '', owner_telegram_id: '' });
-        setError(null);
+      const data = await response.json();
+      if (!response.ok) {
+        setError(data?.message || data?.error || 'Failed to create tenant');
+        return;
+      }
+
+      const createdId = data?.data?.id;
+      setShowCreateTenant(false);
+      setNewTenant({ name: '', slug: '', owner_telegram_id: '', plan: 'free' });
+
+      if (typeof createdId === 'string' && createdId.length > 0 && createdId !== tenantId) {
+        setTenantId(createdId);
       } else {
-        setError(data.message || 'Failed to create tenant');
+        await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
       }
     } catch (err: any) {
-      setError(err.message || 'Failed to create tenant');
+      setError(err?.message || 'Failed to create tenant');
     } finally {
       setIsLoading(false);
     }
@@ -86,34 +109,34 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
 
   const handleCreateProduct = async () => {
     setIsLoading(true);
+    setError(null);
     try {
-      const result = await fetch('/api/v1/products', {
+      const response = await fetch('/api/v1/products', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Tenant-ID': tenantId,
         },
         body: JSON.stringify({
-          sku: `MN-${Math.random().toString(36).substr(2, 8).toUpperCase()}`,
+          sku: `MN-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
           title: 'New Product',
           description: 'Added via admin dashboard',
-          price_cents: 1999,
-          currency: 'USD',
+          price_cents: 1500000,
+          currency: 'UZS',
           stock_quantity: 10,
           category: 'General',
-          image_url: ''
+          image_url: 'https://placehold.co/400x400?text=Product',
         }),
       });
-      const data = await result.json();
-      if (result.ok) {
-        setError(null);
-        const productData = await fetchProducts(undefined, searchQuery);
-        setProducts(productData);
-      } else {
-        setError(data.message || 'Failed to create product');
+      const data = await response.json();
+      if (!response.ok) {
+        setError(data?.message || data?.error || 'Failed to create product');
+        return;
       }
+
+      await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
     } catch (err: any) {
-      setError(err.message || 'Failed to create product');
+      setError(err?.message || 'Failed to create product');
     } finally {
       setIsLoading(false);
     }
@@ -129,68 +152,59 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
   const handleImportSubmit = async () => {
     if (!importFile) return;
     setIsLoading(true);
+    setError(null);
     try {
       const formData = new FormData();
       formData.append('file', importFile);
-      const result = await fetch('/api/v1/products/import', {
+
+      const response = await fetch('/api/v1/products/import', {
         method: 'POST',
         headers: {
           'X-Tenant-ID': tenantId,
         },
         body: formData,
       });
-      const data = await result.json();
-      if (result.ok) {
-        setShowImportModal(false);
-        setImportFile(null);
-        setError(null);
-        const productData = await fetchProducts(undefined, searchQuery);
-        setProducts(productData);
-      } else {
-        setError(data.message || 'Failed to import catalog');
+      const data = await response.json();
+      if (!response.ok) {
+        setError(data?.message || data?.error || 'Failed to import catalog');
+        return;
       }
+
+      setShowImportModal(false);
+      setImportFile(null);
+      await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
     } catch (err: any) {
-      setError(err.message || 'Failed to import catalog');
+      setError(err?.message || 'Failed to import catalog');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleModeChange = (newMode: 'storefront' | 'admin') => {
-    setMode(newMode);
-  };
-
-  const formatPrice = (cents: number) => {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: 'USD',
-    }).format(cents / 100);
+  const formatPrice = (cents: number, currency = 'UZS') => {
+    const amount = (Number(cents) || 0) / 100;
+    return `${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
   };
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col font-sans antialiased text-gray-900">
-      {/* Header with Mode Toggle */}
       <header className="bg-white border-b border-gray-100 px-4 py-3.5 sticky top-0 z-20 shadow-xs flex items-center justify-between">
         <div className="flex items-center space-x-2.5">
           <div className="w-9 h-9 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-md shadow-blue-500/20">
             {mode === 'admin' ? 'A' : 'S'}
           </div>
           <div>
-            <div className="flex items-center space-x-1.5">
-              <h1 className="font-bold text-gray-900 text-sm sm:text-base">
-                {mode === 'admin' ? 'Admin Dashboard' : tenant?.name || 'Telegram Mini Store'}
-              </h1>
-            </div>
-            <p className="text-[11px] text-gray-400 flex items-center space-x-1">
+            <h1 className="font-bold text-gray-900 text-sm sm:text-base">
+              {mode === 'admin' ? 'Admin Dashboard' : tenant?.name || 'Telegram Mini Store'}
+            </h1>
+            <p className="text-[11px] text-gray-400">
               <span>{mode === 'admin' ? 'Admin Mode' : 'Storefront'}</span>
             </p>
           </div>
         </div>
 
-        {/* Mode Toggle */}
         <div className="flex items-center space-x-2">
           <button
-            onClick={() => handleModeChange('storefront')}
+            onClick={() => setMode('storefront')}
             className={`px-3 py-1.5 rounded text-xs font-medium transition ${
               mode === 'storefront' ? 'bg-blue-600 text-white' : 'hover:bg-blue-100 text-blue-600'
             }`}
@@ -198,7 +212,7 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
             Storefront
           </button>
           <button
-            onClick={() => handleModeChange('admin')}
+            onClick={() => setMode('admin')}
             className={`px-3 py-1.5 rounded text-xs font-medium transition ${
               mode === 'admin' ? 'bg-blue-600 text-white' : 'hover:bg-blue-100 text-blue-600'
             }`}
@@ -211,36 +225,37 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
       <main className="flex-1 max-w-2xl w-full mx-auto">
         {mode === 'admin' ? (
           <div className="p-4">
-            {/* Tenant Selection */}
             <div className="mb-4 rounded-lg border border-gray-200 p-4 bg-white shadow-sm">
               <div className="flex items-center justify-between mb-3">
                 <h2 className="font-medium text-gray-900 text-sm">Store Management</h2>
                 <button
-                  onClick={handleCreateTenant}
+                  onClick={() => {
+                    setError(null);
+                    setShowCreateTenant(true);
+                  }}
                   className="px-2 py-1.5 text-xs font-medium text-blue-600 hover:bg-blue-100 rounded transition"
                 >
                   + Create Tenant
                 </button>
               </div>
 
-              {/* Create Tenant Form */}
               {showCreateTenant && (
                 <div className="space-y-3 mb-3">
                   <input
                     value={newTenant.name}
-                    onChange={e => setNewTenant({ ...newTenant, name: e.target.value })}
+                    onChange={(e) => setNewTenant({ ...newTenant, name: e.target.value })}
                     placeholder="Store Name"
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
                   />
                   <input
                     value={newTenant.slug}
-                    onChange={e => setNewTenant({ ...newTenant, slug: e.target.value })}
+                    onChange={(e) => setNewTenant({ ...newTenant, slug: e.target.value })}
                     placeholder="Slug (e.g. clothing-store)"
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
                   />
                   <input
                     value={newTenant.owner_telegram_id}
-                    onChange={e => setNewTenant({ ...newTenant, owner_telegram_id: e.target.value })}
+                    onChange={(e) => setNewTenant({ ...newTenant, owner_telegram_id: e.target.value })}
                     placeholder="Owner Telegram ID"
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
                   />
@@ -261,7 +276,6 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
                 </div>
               )}
 
-              {/* Tenant Info */}
               <div className="text-xs text-gray-500">
                 <p>Tenant ID: {tenantId}</p>
                 <p>Slug: {tenant?.slug || 'N/A'}</p>
@@ -269,7 +283,6 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
               </div>
             </div>
 
-            {/* Product Management */}
             <div className="mb-4 rounded-lg border border-gray-200 p-4 bg-white shadow-sm">
               <div className="flex items-center justify-between mb-3">
                 <h2 className="font-medium text-gray-900 text-sm">Products</h2>
@@ -292,13 +305,15 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
                 </div>
               </div>
 
-              {/* Import Modal */}
               {showImportModal && (
                 <div className="mb-3 p-3 bg-gray-50 rounded border">
                   <p className="text-xs text-gray-500 mb-2">File selected: {importFile?.name}</p>
                   <div className="flex justify-end space-x-2">
                     <button
-                      onClick={() => setShowImportModal(false)}
+                      onClick={() => {
+                        setShowImportModal(false);
+                        setImportFile(null);
+                      }}
                       className="px-3 py-1 text-xs bg-gray-200 text-gray-700 rounded hover:bg-gray-300 transition"
                     >
                       Cancel
@@ -313,25 +328,20 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
                 </div>
               )}
 
-              {isLoading ? (
-                <p className="text-sm text-gray-500">Loading...</p>
-              ) : error ? (
-                <p className="text-sm text-red-500">{error}</p>
-              ) : (
-                <Catalog
-                  products={products}
-                  categories={['All', ...new Set(products.map(p => p.category || 'General'))]}
-                  selectedCategory="All"
-                  setSelectedCategory={() => {}}
-                  searchQuery={searchQuery}
-                  setSearchQuery={setSearchQuery}
-                  loading={isLoading}
-                  error={error}
-                />
-              )}
+              {error && <p className="text-sm text-red-500 mb-2">{error}</p>}
+
+              <Catalog
+                products={products}
+                categories={categories}
+                selectedCategory={selectedCategory}
+                setSelectedCategory={setSelectedCategory}
+                searchQuery={searchQuery}
+                setSearchQuery={setSearchQuery}
+                loading={isLoading}
+                error={error}
+              />
             </div>
 
-            {/* Orders Management */}
             <div className="mb-4 rounded-lg border border-gray-200 p-4 bg-white shadow-sm">
               <h2 className="font-medium text-gray-900 text-sm mb-3">Orders Management</h2>
               <p className="text-xs text-gray-500">
@@ -351,9 +361,9 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
           <div>
             <Catalog
               products={products}
-              categories={['All', ...new Set(products.map(p => p.category || 'General'))]}
-              selectedCategory="All"
-              setSelectedCategory={() => {}}
+              categories={categories}
+              selectedCategory={selectedCategory}
+              setSelectedCategory={setSelectedCategory}
               searchQuery={searchQuery}
               setSearchQuery={setSearchQuery}
               loading={isLoading}
@@ -363,7 +373,6 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
         )}
       </main>
 
-      {/* Sticky Bottom Cart Bar */}
       {totalItems > 0 && (
         <div className="fixed bottom-0 inset-x-0 z-30 p-4 bg-white/90 backdrop-blur-md border-t border-gray-100 shadow-lg max-w-2xl mx-auto">
           <div className="flex items-center justify-between">
@@ -372,7 +381,7 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
                 {totalItems} {totalItems === 1 ? 'item' : 'items'} in cart
               </span>
               <span className="font-bold text-gray-900 text-base">
-                {formatPrice(subtotalCents)}
+                {formatPrice(subtotalCents, products[0]?.currency || 'UZS')}
               </span>
             </div>
             <button
@@ -385,7 +394,6 @@ export const AdminDashboard: React.FC<{ mode: 'storefront' | 'admin'; setMode: (
         </div>
       )}
 
-      {/* Cart Slide-Over Drawer */}
       <CartDrawer />
     </div>
   );
