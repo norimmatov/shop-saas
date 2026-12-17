@@ -1,79 +1,102 @@
 import { Product, Tenant } from '../types';
 
-// Helper to get active tenant id from URL, localStorage, or Telegram SDK
-// Validates that the tenant ID is a proper UUID and sanitizes input
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export const isValidTenantUuid = (value: unknown): value is string =>
+  typeof value === 'string' && UUID_REGEX.test(value.trim());
+
 export const getActiveTenantId = (): string => {
   if (typeof window === 'undefined') return '';
 
   const params = new URLSearchParams(window.location.search);
 
-  // 1. Check URL query params (?tenant_id=...)
-  // Validate that tenant_id is a proper UUID format
-  const tenantIdQuery = params.get('tenant_id');
-  if (tenantIdQuery) {
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]-[89ab][0-9a-f]-[0-9a-f]{12}$/i;
-    if (uuidRegex.test(tenantIdQuery)) {
-      // Valid UUID - store and return
+  const tenantIdQuery = params.get('tenant_id')?.trim();
+  if (tenantIdQuery && UUID_REGEX.test(tenantIdQuery)) {
+    try {
       localStorage.setItem('shop_tenant_id', tenantIdQuery);
-      return tenantIdQuery;
+    } catch {
+      // Ignore storage errors
     }
-    // Invalid UUID format - don't store, fall through to other methods
-    // Don't return this as it could be a guessed UUID
+    return tenantIdQuery;
   }
 
-  // 2. Check Telegram WebApp start_param if available
   try {
-    // @ts-ignore
-    const tg = window.Telegram?.WebApp;
-    const startParam = tg?.initDataUnsafe?.start_param;
-    if (startParam) {
-      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]-[89ab][0-9a-f]-[0-9a-f]{12}$/i;
-      if (uuidRegex.test(startParam)) {
+    const tg = (window as unknown as {
+      Telegram?: { WebApp?: { initDataUnsafe?: { start_param?: string } } };
+    }).Telegram?.WebApp;
+    const startParam = tg?.initDataUnsafe?.start_param?.trim();
+    if (startParam && UUID_REGEX.test(startParam)) {
+      try {
         localStorage.setItem('shop_tenant_id', startParam);
-        return startParam;
+      } catch {
+        // Ignore storage errors
       }
+      return startParam;
     }
-  } catch (e) {
-    // Ignore if not in Telegram
+  } catch {
+    // Ignore outside Telegram
   }
 
-  // 3. Check localStorage saved tenant
-  // Only use saved tenant if it's a valid UUID
-  const savedTenant = localStorage.getItem('shop_tenant_id');
-  if (savedTenant) {
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]-[89ab][0-9a-f]-[0-9a-f]{12}$/i;
-    if (uuidRegex.test(savedTenant)) {
-      return savedTenant;
+  try {
+    const savedTenant = localStorage.getItem('shop_tenant_id')?.trim();
+    if (savedTenant) {
+      if (UUID_REGEX.test(savedTenant)) {
+        return savedTenant;
+      }
+      localStorage.removeItem('shop_tenant_id');
     }
-    // Invalid saved tenant - clear it
-    localStorage.removeItem('shop_tenant_id');
+  } catch {
+    // Ignore storage errors
   }
 
-  // 4. No valid tenant found - return empty string instead of hardcoded default
-  // The caller should handle the absence of a tenant ID appropriately
-  // This prevents tenants from being spoofed via localStorage or URL params
-  return 'acc6b861-0fe9-467b-a418-a6bb219b23fa';
+  return '';
 };
 
-// Base API URL configuration
+const getTelegramInitData = (): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    const tg = (window as unknown as {
+      Telegram?: { WebApp?: { initData?: string } };
+    }).Telegram?.WebApp;
+    return typeof tg?.initData === 'string' ? tg.initData.trim() : '';
+  } catch {
+    return '';
+  }
+};
+
 const getApiBaseUrl = (): string => {
-  return import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api/v1';
+  const envUrl = import.meta.env.VITE_API_BASE_URL;
+  if (typeof envUrl === 'string' && envUrl.trim().length > 0) {
+    return envUrl.trim().replace(/\/+$/, '');
+  }
+  return 'http://localhost:5000/api/v1';
 };
 
 interface FetchOptions extends RequestInit {
   tenantId?: string;
 }
 
-export const apiClient = async <T>(endpoint: string, options: FetchOptions = {}): Promise<T> => {
-  const tenantId = options.tenantId || getActiveTenantId();
+export const apiClient = async <T>(
+  endpoint: string,
+  options: FetchOptions = {}
+): Promise<T> => {
+  const tenantId = (options.tenantId ?? getActiveTenantId()).trim();
+  const initData = getTelegramInitData();
 
   const headers = new Headers(options.headers || {});
   if (tenantId) {
     headers.set('X-Tenant-ID', tenantId);
   }
-  headers.set('Content-Type', 'application/json');
+  if (initData && !headers.has('X-Telegram-Init-Data')) {
+    headers.set('X-Telegram-Init-Data', initData);
+  }
+  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
 
-  const url = `${getApiBaseUrl()}${endpoint}`;
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const url = `${getApiBaseUrl()}${normalizedEndpoint}`;
 
   const response = await fetch(url, {
     ...options,
@@ -81,12 +104,12 @@ export const apiClient = async <T>(endpoint: string, options: FetchOptions = {})
   });
 
   if (!response.ok) {
-    let errorMessage = `API Error: ${response.statusText}`;
+    let errorMessage = `API Error: ${response.status} ${response.statusText}`;
     try {
       const errorBody = await response.json();
-      errorMessage = errorBody.message || errorBody.error || errorMessage;
-    } catch (e) {
-      // Ignore json parse error
+      errorMessage = errorBody?.message || errorBody?.error || errorMessage;
+    } catch {
+      // Ignore non-JSON error body
     }
     throw new Error(errorMessage);
   }
@@ -98,33 +121,42 @@ export const apiClient = async <T>(endpoint: string, options: FetchOptions = {})
   return response.json();
 };
 
-export const fetchProducts = async (category?: string, search?: string): Promise<Product[]> => {
+export const fetchProducts = async (
+  category?: string,
+  search?: string
+): Promise<Product[]> => {
   const params = new URLSearchParams();
-  if (category && category !== 'All') params.set('category', category);
-  if (search) params.set('search', search);
+  if (category && category !== 'All') {
+    params.set('category', category);
+  }
+  if (search && search.trim()) {
+    params.set('query', search.trim());
+  }
 
   const queryStr = params.toString() ? `?${params.toString()}` : '';
   return apiClient<Product[]>(`/products${queryStr}`);
 };
 
 export const fetchTenantInfo = async (tenantId: string): Promise<Tenant> => {
-  // If backend tenant public info endpoint exists, fetch it, otherwise mock fallback
-  try {
-    return await apiClient<Tenant>(`/tenants/current`);
-  } catch (e) {
-    return {
-      id: tenantId,
-      slug: 'demo-store',
-      name: 'Telegram Mini Store',
-      plan: 'pro',
-      status: 'active',
-      settings_json: { currency: 'USD', primary_color: '#2481cc' }
-    };
+  const trimmedId = (tenantId || '').trim();
+  if (!trimmedId) {
+    throw new Error('Tenant ID is required');
   }
+
+  const payload = await apiClient<{ data?: Tenant } | Tenant>(
+    `/tenants/${encodeURIComponent(trimmedId)}`,
+    { tenantId: trimmedId }
+  );
+
+  if (payload && typeof payload === 'object' && 'data' in payload && payload.data) {
+    return payload.data;
+  }
+
+  return payload as Tenant;
 };
 
 export interface CreateOrderPayload {
-  user_id: string;
+  user_id?: string;
   product_ids: string[];
   quantities?: number[];
   customer_note?: string;
@@ -136,14 +168,15 @@ export interface CreatedOrder {
   status: string;
   total_cents: number;
   currency: string;
-  customer_note?: string;
+  customer_note?: string | null;
   created_at: string;
   updated_at: string;
   order_items: Array<{
+    id?: string;
     product_id: string;
     quantity: number;
     unit_price_cents: number;
-    product: {
+    product?: {
       id: string;
       title: string;
       image_url?: string;
@@ -151,13 +184,11 @@ export interface CreatedOrder {
   }>;
 }
 
-// POST /api/v1/orders - Create order from cart
-export const createOrder = async (payload: CreateOrderPayload): Promise<CreatedOrder> => {
+export const createOrder = async (
+  payload: CreateOrderPayload
+): Promise<CreatedOrder> => {
   return apiClient<CreatedOrder>('/orders', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
     body: JSON.stringify(payload),
   });
 };
