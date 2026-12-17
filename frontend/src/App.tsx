@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Store, ShieldCheck, ShoppingBag } from 'lucide-react';
 import { Product, Tenant } from './types';
 import { fetchProducts, fetchTenantInfo, getActiveTenantId } from './services/apiClient';
@@ -7,67 +7,96 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { Catalog } from './components/Catalog';
 import { CartDrawer } from './components/CartDrawer';
 
-const StorefrontMain: React.FC = () => {
+interface StorefrontMainProps {
+  onSwitchToAdmin: () => void;
+}
+
+const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
   const [products, setProducts] = useState<Product[]>([]);
+  const [allCategories, setAllCategories] = useState<string[]>(['All']);
   const [tenant, setTenant] = useState<Tenant | null>(null);
-  const [categories, setCategories] = useState<string[]>(['All']);
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const tenantId = getActiveTenantId();
+  const tenantId = useMemo(() => getActiveTenantId(), []);
   const { totalItems, subtotalCents, setIsCartOpen } = useCart();
 
   useEffect(() => {
-    // Initialize Telegram WebApp theme and readiness if available
     try {
-      // @ts-ignore
-      const tg = window.Telegram?.WebApp;
-      if (tg) {
-        tg.ready();
-        tg.expand();
-      }
-    } catch (e) {
+      const tg = (window as unknown as {
+        Telegram?: { WebApp?: { ready?: () => void; expand?: () => void } };
+      }).Telegram?.WebApp;
+      tg?.ready?.();
+      tg?.expand?.();
+    } catch {
       // Running outside Telegram
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
 
     const loadData = async () => {
       setLoading(true);
       setError(null);
+
       try {
+        if (!tenantId) {
+          throw new Error('Active tenant ID is missing');
+        }
+
         const [tenantData, productData] = await Promise.all([
           fetchTenantInfo(tenantId),
-          fetchProducts(selectedCategory === 'All' ? undefined : selectedCategory, searchQuery)
+          fetchProducts(
+            selectedCategory === 'All' ? undefined : selectedCategory,
+            searchQuery || undefined
+          ),
         ]);
 
-        setTenant(tenantData);
-        setProducts(productData);
+        if (cancelled) return;
 
-        // Extract unique categories
-        const cats = ['All', ...Array.from(new Set(productData.map(p => p.category || 'General')))];
-        setCategories(cats);
+        setTenant(tenantData);
+        const safeProducts = Array.isArray(productData) ? productData : [];
+        setProducts(safeProducts);
+
+        setAllCategories((prev) => {
+          const merged = new Set<string>(['All', ...prev]);
+          for (const p of safeProducts) {
+            merged.add(p.category || 'General');
+          }
+          return Array.from(merged);
+        });
       } catch (err: any) {
+        if (cancelled) return;
         console.error('Failed to load store data:', err);
-        setError(err.message || 'Failed to connect to store backend');
+        setError(err?.message || 'Failed to connect to store backend');
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
-    loadData();
+    void loadData();
+
+    return () => {
+      cancelled = true;
+    };
   }, [tenantId, selectedCategory, searchQuery]);
 
-  const formatPrice = (cents: number) => {
+  const formatPrice = (cents: number, currency = 'UZS') => {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: 'USD',
-    }).format(cents / 100);
+      currency: currency || 'UZS',
+    }).format((Number(cents) || 0) / 100);
   };
+
+  const activeCurrency = products[0]?.currency || 'UZS';
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col font-sans antialiased text-gray-900">
-      {/* Top Header / Store Banner */}
       <header className="bg-white border-b border-gray-100 px-4 py-3.5 sticky top-0 z-20 shadow-xs flex items-center justify-between">
         <div className="flex items-center space-x-2.5">
           <div className="w-9 h-9 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-md shadow-blue-500/20">
@@ -80,32 +109,39 @@ const StorefrontMain: React.FC = () => {
               </h1>
               <ShieldCheck className="w-4 h-4 text-blue-600" />
             </div>
-            <p className="text-[11px] text-gray-400 flex items-center space-x-1">
+            <p className="text-[11px] text-gray-400">
               <span>Verified Store • Powered by SaaS</span>
             </p>
           </div>
         </div>
 
-        {/* Cart Trigger Badge */}
-        <button
-          onClick={() => setIsCartOpen(true)}
-          className="relative bg-gray-100 hover:bg-gray-200 p-2.5 rounded-xl transition flex items-center space-x-2 text-gray-700"
-        >
-          <ShoppingBag className="w-5 h-5" />
-          <span className="sr-only">Open Cart</span>
-          {totalItems > 0 && (
-            <span className="absolute -top-1.5 -right-1.5 bg-blue-600 text-white text-[11px] font-bold w-5 h-5 rounded-full flex items-center justify-center shadow-md animate-bounce">
-              {totalItems}
-            </span>
-          )}
-        </button>
+        <div className="flex items-center space-x-2">
+          <button
+            onClick={onSwitchToAdmin}
+            className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-blue-600 bg-blue-50 hover:bg-blue-100 transition"
+          >
+            Admin
+          </button>
+
+          <button
+            onClick={() => setIsCartOpen(true)}
+            className="relative bg-gray-100 hover:bg-gray-200 p-2.5 rounded-xl transition flex items-center space-x-2 text-gray-700"
+          >
+            <ShoppingBag className="w-5 h-5" />
+            <span className="sr-only">Open Cart</span>
+            {totalItems > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 bg-blue-600 text-white text-[11px] font-bold w-5 h-5 rounded-full flex items-center justify-center shadow-md animate-bounce">
+                {totalItems}
+              </span>
+            )}
+          </button>
+        </div>
       </header>
 
-      {/* Catalog & Search */}
       <main className="flex-1 max-w-2xl w-full mx-auto">
         <Catalog
           products={products}
-          categories={categories}
+          categories={allCategories}
           selectedCategory={selectedCategory}
           setSelectedCategory={setSelectedCategory}
           searchQuery={searchQuery}
@@ -115,7 +151,6 @@ const StorefrontMain: React.FC = () => {
         />
       </main>
 
-      {/* Sticky Bottom Cart Bar (shows when items in cart) */}
       {totalItems > 0 && (
         <div className="fixed bottom-0 inset-x-0 z-30 p-4 bg-white/90 backdrop-blur-md border-t border-gray-100 shadow-lg max-w-2xl mx-auto">
           <div className="flex items-center justify-between">
@@ -124,7 +159,7 @@ const StorefrontMain: React.FC = () => {
                 {totalItems} {totalItems === 1 ? 'item' : 'items'} in cart
               </span>
               <span className="font-bold text-gray-900 text-base">
-                {formatPrice(subtotalCents)}
+                {formatPrice(subtotalCents, activeCurrency)}
               </span>
             </div>
             <button
@@ -137,23 +172,38 @@ const StorefrontMain: React.FC = () => {
         </div>
       )}
 
-      {/* Cart Slide-Over Drawer */}
       <CartDrawer />
     </div>
   );
 };
 
 export const App: React.FC = () => {
-  const [mode, setMode] = useState<'storefront' | 'admin'>('storefront');
+  const [mode, setMode] = useState<'storefront' | 'admin'>(() => {
+    if (typeof window === 'undefined') return 'storefront';
+    try {
+      const saved = localStorage.getItem('admin_mode');
+      return saved === 'admin' ? 'admin' : 'storefront';
+    } catch {
+      return 'storefront';
+    }
+  });
 
   const handleModeChange = (newMode: 'storefront' | 'admin') => {
     setMode(newMode);
-    localStorage.setItem('admin_mode', newMode);
+    try {
+      localStorage.setItem('admin_mode', newMode);
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   return (
     <CartProvider>
-      {mode === 'storefront' ? <StorefrontMain /> : <AdminDashboard mode={mode} setMode={handleModeChange} />}
+      {mode === 'storefront' ? (
+        <StorefrontMain onSwitchToAdmin={() => handleModeChange('admin')} />
+      ) : (
+        <AdminDashboard mode={mode} setMode={handleModeChange} />
+      )}
     </CartProvider>
   );
 };
