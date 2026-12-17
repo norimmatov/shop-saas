@@ -5,58 +5,144 @@ export interface Product {
   tenant_id: string;
   sku: string;
   title: string;
-  description?: string;
+  description?: string | null;
   price_cents: number;
   currency: string;
   stock_quantity: number;
-  category?: string;
-  image_url?: string;
+  category?: string | null;
+  image_url?: string | null;
   is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
-const ALLOWED_IMAGE_PROTOCOLS = ['https:', 'http:'];
+const ALLOWED_IMAGE_PROTOCOLS = new Set(['https:', 'http:']);
+const ALLOWED_UPDATE_FIELDS = [
+  'sku',
+  'title',
+  'description',
+  'price_cents',
+  'currency',
+  'stock_quantity',
+  'category',
+  'image_url',
+  'is_active',
+] as const;
 
-export const validateProductInput = (input: Partial<Product>): { valid: boolean; error?: string } => {
-  if (input.price_cents !== undefined && (input.price_cents < 0 || !Number.isInteger(input.price_cents))) {
-    return { valid: false, error: 'price_cents must be a non-negative integer' };
-  }
-  if (input.stock_quantity !== undefined && (input.stock_quantity < 0 || !Number.isInteger(input.stock_quantity))) {
-    return { valid: false, error: 'stock_quantity must be a non-negative integer' };
-  }
-  if (input.image_url) {
-    const url = input.image_url;
-    const hasValidProtocol = ALLOWED_IMAGE_PROTOCOLS.some((protocol) => url.startsWith(protocol));
-    if (!hasValidProtocol) {
-      return { valid: false, error: `image_url must use one of these protocols: ${ALLOWED_IMAGE_PROTOCOLS.join(', ')}. javascript: and data: URLs are blocked for XSS prevention.` };
+function createHttpError(message: string, status: number): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, '\\$&');
+}
+
+function normalizePositiveInt(raw: unknown, fallback: number, max?: number): number {
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(num) || num < 1) return fallback;
+  const floored = Math.floor(num);
+  return max ? Math.min(floored, max) : floored;
+}
+
+export const validateProductInput = (
+  input: Partial<Product>,
+  isCreate = false
+): { valid: boolean; error?: string } => {
+  if (isCreate) {
+    if (!input.sku || typeof input.sku !== 'string' || !input.sku.trim()) {
+      return { valid: false, error: 'sku is required' };
+    }
+    if (!input.title || typeof input.title !== 'string' || !input.title.trim()) {
+      return { valid: false, error: 'title is required' };
+    }
+    if (
+      input.price_cents === undefined ||
+      typeof input.price_cents !== 'number' ||
+      !Number.isInteger(input.price_cents) ||
+      input.price_cents < 0
+    ) {
+      return { valid: false, error: 'price_cents must be a non-negative integer' };
+    }
+    if (
+      input.stock_quantity === undefined ||
+      typeof input.stock_quantity !== 'number' ||
+      !Number.isInteger(input.stock_quantity) ||
+      input.stock_quantity < 0
+    ) {
+      return { valid: false, error: 'stock_quantity must be a non-negative integer' };
+    }
+  } else {
+    if (
+      input.price_cents !== undefined &&
+      (typeof input.price_cents !== 'number' ||
+        input.price_cents < 0 ||
+        !Number.isInteger(input.price_cents))
+    ) {
+      return { valid: false, error: 'price_cents must be a non-negative integer' };
+    }
+    if (
+      input.stock_quantity !== undefined &&
+      (typeof input.stock_quantity !== 'number' ||
+        input.stock_quantity < 0 ||
+        !Number.isInteger(input.stock_quantity))
+    ) {
+      return { valid: false, error: 'stock_quantity must be a non-negative integer' };
     }
   }
-  if (input.title && input.title.length > 255) {
+
+  if (input.image_url !== undefined && input.image_url !== null && input.image_url !== '') {
+    try {
+      const parsedUrl = new URL(String(input.image_url).trim());
+      if (!ALLOWED_IMAGE_PROTOCOLS.has(parsedUrl.protocol)) {
+        return {
+          valid: false,
+          error:
+            'image_url must use http: or https: protocol. javascript: and data: URLs are blocked.',
+        };
+      }
+    } catch {
+      return { valid: false, error: 'image_url must be a valid URL' };
+    }
+  }
+
+  if (input.title !== undefined && input.title !== null && String(input.title).length > 255) {
     return { valid: false, error: 'title must not exceed 255 characters' };
   }
-  if (input.sku && input.sku.length > 100) {
+
+  if (input.sku !== undefined && input.sku !== null && String(input.sku).length > 100) {
     return { valid: false, error: 'sku must not exceed 100 characters' };
   }
+
   return { valid: true };
 };
 
-export const listProducts = async (tenantId: string, filters: { category?: string; query?: string; page?: number; limit?: number }) => {
-  const { category, query, page = 1, limit = 10 } = filters;
+export const listProducts = async (
+  tenantId: string,
+  filters: { category?: string; query?: string; page?: number; limit?: number }
+) => {
+  const page = normalizePositiveInt(filters.page, 1);
+  const limit = normalizePositiveInt(filters.limit, 10, 100);
   const offset = (page - 1) * limit;
+
   let sql = 'SELECT * FROM products WHERE tenant_id = $1 AND is_active = true';
-  const values: any[] = [tenantId];
-  let paramCount = 2;
+  const values: unknown[] = [tenantId];
+  let paramIndex = 2;
 
-  if (category) {
-    sql += ` AND category = $${paramCount++}`;
-    values.push(category);
-  }
-  if (query) {
-    sql += ` AND (title ILIKE $${paramCount} OR description ILIKE $${paramCount})`;
-    values.push(`%${query}%`);
-    paramCount++;
+  if (typeof filters.category === 'string' && filters.category.trim()) {
+    sql += ` AND category = $${paramIndex++}`;
+    values.push(filters.category.trim());
   }
 
-  sql += ` LIMIT $${paramCount++} OFFSET $${paramCount}`;
+  if (typeof filters.query === 'string' && filters.query.trim()) {
+    const escapedQuery = escapeLikePattern(filters.query.trim());
+    sql += ` AND (title ILIKE $${paramIndex} ESCAPE '\\' OR description ILIKE $${paramIndex} ESCAPE '\\')`;
+    values.push(`%${escapedQuery}%`);
+    paramIndex++;
+  }
+
+  sql += ` ORDER BY id ASC LIMIT $${paramIndex++} OFFSET $${paramIndex}`;
   values.push(limit, offset);
 
   const { rows } = await pool.query(sql, values);
@@ -64,61 +150,123 @@ export const listProducts = async (tenantId: string, filters: { category?: strin
 };
 
 export const getProductById = async (tenantId: string, productId: string) => {
-  const { rows } = await pool.query('SELECT * FROM products WHERE tenant_id = $1 AND id = $2', [tenantId, productId]);
-  return rows[0];
-};
-
-export const createProduct = async (tenantId: string, input: Omit<Product, 'id' | 'tenant_id' | 'is_active'>) => {
-  // Validate input before DB operation
-  const validation = validateProductInput(input);
-  if (!validation.valid) {
-    const error: any = new Error(validation.error!);
-    error.status = 400;
-    throw error;
-  }
-
-  const { sku, title, description, price_cents, currency, stock_quantity, category, image_url } = input;
   const { rows } = await pool.query(
-    'INSERT INTO products (tenant_id, sku, title, description, price_cents, currency, stock_quantity, category, image_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *',
-    [tenantId, sku, title, description, price_cents, currency || 'USD', stock_quantity, category, image_url]
+    'SELECT * FROM products WHERE tenant_id = $1 AND id = $2',
+    [tenantId, productId]
   );
-  return rows[0];
+  return rows[0] ?? null;
 };
 
-export const updateProduct = async (tenantId: string, productId: string, input: Partial<Omit<Product, 'id' | 'tenant_id'>>) => {
-  // Validate input before DB operation
-  const validation = validateProductInput(input as Partial<Product>);
+export const createProduct = async (
+  tenantId: string,
+  input: Omit<Product, 'id' | 'tenant_id' | 'is_active'>
+) => {
+  const validation = validateProductInput(input, true);
   if (!validation.valid) {
-    const error: any = new Error(validation.error!);
-    error.status = 400;
-    throw error;
+    throw createHttpError(validation.error!, 400);
   }
 
-  // Whitelist allowed update fields to prevent column manipulation
-  const allowedFields = ['sku', 'title', 'description', 'price_cents', 'currency', 'stock_quantity', 'category', 'image_url', 'is_active'];
-  const updateKeys = Object.keys(input).filter(key => allowedFields.includes(key));
+  const {
+    sku,
+    title,
+    description = null,
+    price_cents,
+    currency = 'UZS',
+    stock_quantity,
+    category = null,
+    image_url = null,
+  } = input;
+
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO products (
+        tenant_id, sku, title, description, price_cents, currency, stock_quantity, category, image_url
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *`,
+      [
+        tenantId,
+        sku.trim(),
+        title.trim(),
+        description,
+        price_cents,
+        currency,
+        stock_quantity,
+        category,
+        image_url,
+      ]
+    );
+    return rows[0];
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      throw createHttpError('A product with this SKU already exists for this tenant', 409);
+    }
+    throw err;
+  }
+};
+
+export const updateProduct = async (
+  tenantId: string,
+  productId: string,
+  input: Partial<Omit<Product, 'id' | 'tenant_id'>>
+) => {
+  const validation = validateProductInput(input as Partial<Product>, false);
+  if (!validation.valid) {
+    throw createHttpError(validation.error!, 400);
+  }
+
+  const rawKeys = Object.keys(input ?? {});
+  const rejectedKeys = rawKeys.filter(
+    (key) => !ALLOWED_UPDATE_FIELDS.includes(key as (typeof ALLOWED_UPDATE_FIELDS)[number])
+  );
+
+  if (rejectedKeys.length > 0) {
+    throw createHttpError(
+      `Rejected update fields: ${rejectedKeys.join(', ')}. Allowed fields: ${ALLOWED_UPDATE_FIELDS.join(', ')}`,
+      400
+    );
+  }
+
+  const updateKeys = rawKeys.filter((key) =>
+    ALLOWED_UPDATE_FIELDS.includes(key as (typeof ALLOWED_UPDATE_FIELDS)[number])
+  );
 
   if (updateKeys.length === 0) {
-    const error: any = new Error('No valid fields to update');
-    error.status = 400;
-    throw error;
+    throw createHttpError('No valid fields to update', 400);
   }
 
-  // Reject unknown fields
-  const rejectedKeys = Object.keys(input).filter(key => !allowedFields.includes(key));
-  if (rejectedKeys.length > 0) {
-    const error: any = new Error(`Rejected update fields: ${rejectedKeys.join(', ')}. Allowed fields: ${allowedFields.join(', ')}`);
-    error.status = 400;
-    throw error;
-  }
+  const setClauses = updateKeys.map((key, i) => `${key} = $${i + 3}`);
+  setClauses.push('updated_at = CURRENT_TIMESTAMP');
 
-  const fields = updateKeys.map((key, i) => `${key} = $${i + 3}`).join(', ');
-  const values = [tenantId, productId, ...updateKeys.map((key, i) => (input as any)[key])];
-  const { rows } = await pool.query(`UPDATE products SET ${fields} WHERE tenant_id = $1 AND id = $2 RETURNING *`, values);
-  return rows[0];
+  const values = [
+    tenantId,
+    productId,
+    ...updateKeys.map((key) => (input as Record<string, unknown>)[key]),
+  ];
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE products
+       SET ${setClauses.join(', ')}
+       WHERE tenant_id = $1 AND id = $2
+       RETURNING *`,
+      values
+    );
+    return rows[0] ?? null;
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      throw createHttpError('A product with this SKU already exists for this tenant', 409);
+    }
+    throw err;
+  }
 };
 
-export const deleteProduct = async (tenantId: string, productId: string) => {
-  // Soft delete
-  await pool.query('UPDATE products SET is_active = false WHERE tenant_id = $1 AND id = $2', [tenantId, productId]);
+export const deleteProduct = async (tenantId: string, productId: string): Promise<boolean> => {
+  const { rows } = await pool.query(
+    `UPDATE products
+     SET is_active = false, updated_at = CURRENT_TIMESTAMP
+     WHERE tenant_id = $1 AND id = $2
+     RETURNING id`,
+    [tenantId, productId]
+  );
+  return rows.length > 0;
 };
