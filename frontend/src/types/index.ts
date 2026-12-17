@@ -1,11 +1,16 @@
+export type TenantPlan = 'free' | 'pro' | 'enterprise';
+export type TenantStatus = 'active' | 'suspended' | 'pending';
+
 export interface Tenant {
   id: string;
   slug: string;
   name: string;
-  plan: 'free' | 'pro' | 'enterprise';
-  status: 'active' | 'suspended' | 'pending';
-  settings_json: Record<string, any>;
+  plan: TenantPlan;
+  status: TenantStatus;
+  settings_json: Record<string, unknown>;
 }
+
+export type UserRole = 'owner' | 'admin' | 'customer';
 
 export interface User {
   id: string;
@@ -14,7 +19,7 @@ export interface User {
   username?: string;
   first_name?: string;
   last_name?: string;
-  role: 'owner' | 'admin' | 'customer';
+  role: UserRole;
 }
 
 export interface Product {
@@ -39,15 +44,18 @@ export interface OrderItem {
   product?: Product;
 }
 
+export type OrderStatus = 'pending' | 'confirmed' | 'paid' | 'shipped' | 'cancelled';
+
 export interface Order {
   id: string;
   tenant_id: string;
-  user_id: string;
+  user_id: string | null;
   order_number: string;
-  status: 'pending' | 'confirmed' | 'paid' | 'shipped' | 'cancelled';
+  status: OrderStatus;
   total_cents: number;
   currency: string;
-  customer_note?: string;
+  customer_note?: string | null;
+  order_items?: OrderItem[];
   items?: OrderItem[];
   created_at: string;
 }
