@@ -2,160 +2,160 @@ import pool from '../db/pool.js';
 import * as XLSX from 'xlsx';
 import { Product } from './productService.js';
 
-interface ImportResult {
+export interface ImportResult {
   importedCount: number;
   updatedCount: number;
   failedRows: Array<{ row: number; reason: string }>;
 }
 
-/**
- * Parses and imports products from a CSV/Excel buffer.
- * Supports upsert by (tenant_id, sku).
- * Includes security hardening for formula injection, file size, and row limits.
- */
-export const importCatalogFromBuffer = async (
-  tenantId: string,
-  buffer: Buffer
-): Promise<ImportResult> => {
-  const workbook = XLSX.read(buffer, { type: 'buffer' });
-  const sheetName = workbook.SheetNames[0];
-  const worksheet = workbook.Sheets[sheetName];
-  const data = XLSX.utils.sheet_to_json<any>(worksheet);
+export interface ImportOptions {
+  defaultCurrency?: string;
+  maxRows?: number;
+}
 
-  const result: ImportResult = {
-    importedCount: 0,
-    updatedCount: 0,
-    failedRows: [],
-  };
+const FORMULA_PREFIX_REGEX = /^[=+\-@]/;
 
-  // Cap maximum rows per upload to prevent resource exhaustion
-  const MAX_ROWS = 5000;
-  const limitedData = data.slice(0, MAX_ROWS);
+function sanitizeCellString(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  const cleaned = String(value).replace(FORMULA_PREFIX_REGEX, '').trim();
+  return cleaned;
+}
 
-  for (let i = 0; i < limitedData.length; i++) {
-    const row = limitedData[i];
-    const rowNumber = i + 2; // +1 for 0-index, +1 for header row
+function findColumnValue(row: Record<string, unknown>, keys: string[]): unknown {
+  const rowEntries = Object.entries(row);
+  for (const key of keys) {
+    const target = key.toLowerCase();
+    const match = rowEntries.find(([k]) => k.trim().toLowerCase() === target);
+    if (match) return match[1];
+  }
+  return undefined;
+}
 
-    try {
-      const product = mapRowToProduct(row);
-      if (!product.sku || !product.title) {
-        result.failedRows.push({
-          row: rowNumber,
-          reason: 'Missing required fields: sku and title are mandatory.',
-        });
-        continue;
-      }
-
-      // Validate price and stock quantity are non-negative
-      if (product.price_cents !== undefined && product.price_cents < 0) {
-        result.failedRows.push({
-          row: rowNumber,
-          reason: 'Negative price_cents not allowed',
-        });
-        continue;
-      }
-      if (product.stock_quantity !== undefined && product.stock_quantity < 0) {
-        result.failedRows.push({
-          row: rowNumber,
-          reason: 'Negative stock_quantity not allowed',
-        });
-        continue;
-      }
-
-      // Sanitize string fields against formula injection (= + - @ prefixes)
-      sanitizeFormulaInjection(product);
-
-      const upsertResult = await upsertProduct(tenantId, product);
-      if (upsertResult === 'inserted') {
-        result.importedCount++;
-      } else {
-        result.updatedCount++;
-      }
-    } catch (error: any) {
-      result.failedRows.push({
-        row: rowNumber,
-        reason: error.message || 'Unknown error during row processing',
-      });
+function parsePriceCents(row: Record<string, unknown>): {
+  priceCents?: number;
+  error?: string;
+} {
+  const rawCents = findColumnValue(row, ['price_cents']);
+  if (rawCents !== undefined && rawCents !== null && String(rawCents).trim() !== '') {
+    const num = Number(String(rawCents).replace(/,/g, '').trim());
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+      return { error: 'Invalid price_cents value' };
     }
+    return { priceCents: num };
   }
 
-  return result;
-};
-
-/**
- * Sanitizes spreadsheet formula injection attacks.
- * Spreadsheet formulas often start with =, +, -, or @ characters.
- * These prefixes in data fields can execute malicious formulas.
- * We strip these prefixes from all string fields derived from spreadsheet data.
- */
-function sanitizeFormulaInjection(product: Partial<Product>): void {
-  const formulaPrefixes = /^[=+\-@]/;
-
-  const sanitizeString = (value: any): string => {
-    if (typeof value !== 'string') return value;
-    // Strip formula-injection prefixes
-    return value.replace(formulaPrefixes, '');
-  };
-
-  // Sanitize all string fields that could contain formula injection
-  if (product.sku) product.sku = sanitizeString(product.sku);
-  if (product.title) product.title = sanitizeString(product.title);
-  if (product.description) product.description = sanitizeString(product.description);
-  if (product.category) product.category = sanitizeString(product.category);
-  if (product.image_url) product.image_url = sanitizeString(product.image_url);
-}
-
-/**
- * Maps a generic row object to a Product input structure.
- * Handles common column name variations.
- */
-function mapRowToProduct(row: any): Partial<Product> {
-  const findValue = (keys: string[]) => {
-    for (const key of keys) {
-      const lowerKey = key.toLowerCase();
-      const foundKey = Object.keys(row).find(k => k.toLowerCase() === lowerKey);
-      if (foundKey) return row[foundKey];
-    }
-    return undefined;
-  };
-
-  return {
-    sku: String(findValue(['sku', 'id', 'code']) || ''),
-    title: String(findValue(['title', 'name', 'product_name']) || ''),
-    description: String(findValue(['description', 'desc', 'summary']) || ''),
-    price_cents: parsePrice(findValue(['price_cents', 'price', 'amount'])),
-    currency: String(findValue(['currency']) || 'USD'),
-    stock_quantity: parseInt(String(findValue(['stock_quantity', 'stock', 'quantity', 'qty']) || '0'), 10),
-    category: String(findValue(['category', 'type']) || ''),
-    image_url: String(findValue(['image_url', 'image', 'img']) || ''),
-    is_active: parseBoolean(findValue(['is_active', 'active', 'enabled']), true),
-  };
-}
-
-function parsePrice(value: any): number {
-  if (value === undefined || value === null) return 0;
-
-  // If it's already a number and looks like cents (large integer), or if we specifically named it price_cents
-  if (typeof value === 'number' && Number.isInteger(value) && value > 1000) {
-    return value;
+  const rawPrice = findColumnValue(row, ['price', 'amount']);
+  if (rawPrice === undefined || rawPrice === null || String(rawPrice).trim() === '') {
+    return { priceCents: 0 };
   }
 
-  // Otherwise treat as decimal dollars and convert to cents
-  const num = typeof value === 'string' ? parseFloat(value.replace(/[^0-9.-]+/g, "")) : value;
-  return Math.round(num * 100);
+  if (typeof rawPrice === 'number') {
+    if (!Number.isFinite(rawPrice) || rawPrice < 0) {
+      return { error: 'Invalid price value' };
+    }
+    return { priceCents: Math.round(rawPrice * 100) };
+  }
+
+  const cleanedStr = String(rawPrice).replace(/[^0-9.-]+/g, '').trim();
+  const parsed = Number.parseFloat(cleanedStr);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { error: 'Invalid price value' };
+  }
+
+  return { priceCents: Math.round(parsed * 100) };
 }
 
-function parseBoolean(value: any, defaultValue: boolean): boolean {
-  if (value === undefined || value === null) return defaultValue;
+function parseStockQuantity(row: Record<string, unknown>): {
+  stockQuantity?: number;
+  error?: string;
+} {
+  const rawStock = findColumnValue(row, ['stock_quantity', 'stock', 'quantity', 'qty']);
+  if (rawStock === undefined || rawStock === null || String(rawStock).trim() === '') {
+    return { stockQuantity: 0 };
+  }
+
+  if (typeof rawStock === 'number') {
+    if (!Number.isInteger(rawStock) || rawStock < 0) {
+      return { error: 'stock_quantity must be a non-negative integer' };
+    }
+    return { stockQuantity: rawStock };
+  }
+
+  const trimmed = String(rawStock).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return { error: 'stock_quantity must be a non-negative integer' };
+  }
+
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return { error: 'stock_quantity must be a non-negative integer' };
+  }
+
+  return { stockQuantity: parsed };
+}
+
+function parseBooleanValue(value: unknown, defaultValue: boolean): boolean {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return defaultValue;
+  }
   if (typeof value === 'boolean') return value;
-  const str = String(value).toLowerCase();
-  if (['true', 'yes', '1', 'y', 't'].includes(str)) return true;
-  if (['false', 'no', '0', 'n', 'f'].includes(str)) return false;
+
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', 'yes', '1', 'y', 't'].includes(normalized)) return true;
+  if (['false', 'no', '0', 'n', 'f'].includes(normalized)) return false;
   return defaultValue;
 }
 
-async function upsertProduct(tenantId: string, p: Partial<Product>): Promise<'inserted' | 'updated'> {
-  // Use ON CONFLICT (tenant_id, sku) for upsert
+function mapRowToProduct(
+  row: Record<string, unknown>,
+  defaultCurrency: string
+): { product?: Partial<Product>; error?: string } {
+  const sku = sanitizeCellString(findColumnValue(row, ['sku', 'id', 'code']));
+  const title = sanitizeCellString(findColumnValue(row, ['title', 'name', 'product_name']));
+
+  if (!sku || !title) {
+    return { error: 'Missing required fields: sku and title are mandatory.' };
+  }
+
+  const priceResult = parsePriceCents(row);
+  if (priceResult.error || priceResult.priceCents === undefined) {
+    return { error: priceResult.error || 'Invalid price' };
+  }
+
+  const stockResult = parseStockQuantity(row);
+  if (stockResult.error || stockResult.stockQuantity === undefined) {
+    return { error: stockResult.error || 'Invalid stock_quantity' };
+  }
+
+  const description = sanitizeCellString(findColumnValue(row, ['description', 'desc', 'summary']));
+  const category = sanitizeCellString(findColumnValue(row, ['category', 'type']));
+  const imageUrl = sanitizeCellString(findColumnValue(row, ['image_url', 'image', 'img']));
+  const rawCurrency = sanitizeCellString(findColumnValue(row, ['currency']));
+  const currency = rawCurrency ? rawCurrency.toUpperCase() : defaultCurrency;
+  const isActive = parseBooleanValue(
+    findColumnValue(row, ['is_active', 'active', 'enabled']),
+    true
+  );
+
+  return {
+    product: {
+      sku,
+      title,
+      description: description || undefined,
+      price_cents: priceResult.priceCents,
+      currency,
+      stock_quantity: stockResult.stockQuantity,
+      category: category || undefined,
+      image_url: imageUrl || undefined,
+      is_active: isActive,
+    },
+  };
+}
+
+async function upsertProduct(
+  tenantId: string,
+  p: Partial<Product>
+): Promise<'inserted' | 'updated'> {
   const query = `
     INSERT INTO products (
       tenant_id, sku, title, description, price_cents, currency, stock_quantity, category, image_url, is_active
@@ -177,15 +177,70 @@ async function upsertProduct(tenantId: string, p: Partial<Product>): Promise<'in
     tenantId,
     p.sku,
     p.title,
-    p.description || null,
-    p.price_cents || 0,
-    p.currency || 'USD',
-    p.stock_quantity || 0,
-    p.category || null,
-    p.image_url || null,
-    p.is_active ?? true
+    p.description ?? null,
+    p.price_cents ?? 0,
+    p.currency ?? 'UZS',
+    p.stock_quantity ?? 0,
+    p.category ?? null,
+    p.image_url ?? null,
+    p.is_active ?? true,
   ];
 
   const { rows } = await pool.query(query, values);
   return rows[0].inserted ? 'inserted' : 'updated';
 }
+
+export const importCatalogFromBuffer = async (
+  tenantId: string,
+  buffer: Buffer,
+  options: ImportOptions = {}
+): Promise<ImportResult> => {
+  const maxRows = options.maxRows ?? 5000;
+  const defaultCurrency = (options.defaultCurrency || 'UZS').toUpperCase();
+
+  const workbook = XLSX.read(buffer, { type: 'buffer' });
+  const sheetName = workbook.SheetNames[0];
+  const worksheet = sheetName ? workbook.Sheets[sheetName] : undefined;
+
+  const result: ImportResult = {
+    importedCount: 0,
+    updatedCount: 0,
+    failedRows: [],
+  };
+
+  if (!worksheet) {
+    result.failedRows.push({ row: 1, reason: 'Worksheet is empty or missing' });
+    return result;
+  }
+
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { defval: '' });
+  const limitedRows = rows.slice(0, maxRows);
+
+  for (let i = 0; i < limitedRows.length; i++) {
+    const rowNumber = i + 2;
+    try {
+      const { product, error } = mapRowToProduct(limitedRows[i], defaultCurrency);
+      if (error || !product) {
+        result.failedRows.push({
+          row: rowNumber,
+          reason: error || 'Invalid product row',
+        });
+        continue;
+      }
+
+      const outcome = await upsertProduct(tenantId, product);
+      if (outcome === 'inserted') {
+        result.importedCount++;
+      } else {
+        result.updatedCount++;
+      }
+    } catch (err: any) {
+      result.failedRows.push({
+        row: rowNumber,
+        reason: err?.message || 'Unknown error during row processing',
+      });
+    }
+  }
+
+  return result;
+};
