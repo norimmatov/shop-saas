@@ -1,17 +1,30 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Store, ShieldCheck, ShoppingBag } from 'lucide-react';
 import { Product, Tenant } from './types';
-import { fetchProducts, fetchTenantInfo, getActiveTenantId } from './services/apiClient';
+import {
+  fetchProducts,
+  fetchTenantInfo,
+  getActiveTenantContext,
+  setActiveTenantContext,
+} from './services/apiClient';
 import { CartProvider, useCart } from './context/CartContext';
 import { AdminDashboard } from './components/AdminDashboard';
 import { Catalog } from './components/Catalog';
 import { CartDrawer } from './components/CartDrawer';
 
 interface StorefrontMainProps {
+  tenantId: string;
+  tenantSlug: string;
+  onTenantResolved: (id: string, slug?: string) => void;
   onSwitchToAdmin: () => void;
 }
 
-const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
+const StorefrontMain: React.FC<StorefrontMainProps> = ({
+  tenantId,
+  tenantSlug,
+  onTenantResolved,
+  onSwitchToAdmin,
+}) => {
   const [products, setProducts] = useState<Product[]>([]);
   const [allCategories, setAllCategories] = useState<string[]>(['All']);
   const [tenant, setTenant] = useState<Tenant | null>(null);
@@ -20,8 +33,7 @@ const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const tenantId = useMemo(() => getActiveTenantId(), []);
-  const { totalItems, subtotalCents, setIsCartOpen } = useCart();
+  const { totalItems, subtotalCents, setIsCartOpen, syncCartWithProducts } = useCart();
 
   useEffect(() => {
     try {
@@ -43,23 +55,29 @@ const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
       setError(null);
 
       try {
-        if (!tenantId) {
-          throw new Error('Active tenant ID is missing');
+        const identifier = tenantId || tenantSlug;
+        if (!identifier) {
+          throw new Error('Active tenant ID or slug is missing');
         }
 
-        const [tenantData, productData] = await Promise.all([
-          fetchTenantInfo(tenantId),
-          fetchProducts(
-            selectedCategory === 'All' ? undefined : selectedCategory,
-            searchQuery || undefined
-          ),
-        ]);
-
+        const tenantData = await fetchTenantInfo(identifier);
         if (cancelled) return;
 
         setTenant(tenantData);
+        if (tenantData.id && tenantData.id !== tenantId) {
+          onTenantResolved(tenantData.id, tenantData.slug);
+        }
+
+        const productData = await fetchProducts(
+          selectedCategory === 'All' ? undefined : selectedCategory,
+          searchQuery || undefined,
+          { tenantId: tenantData.id, tenantSlug: tenantData.slug }
+        );
+        if (cancelled) return;
+
         const safeProducts = Array.isArray(productData) ? productData : [];
         setProducts(safeProducts);
+        syncCartWithProducts(safeProducts);
 
         setAllCategories((prev) => {
           const merged = new Set<string>(['All', ...prev]);
@@ -84,13 +102,19 @@ const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
     return () => {
       cancelled = true;
     };
-  }, [tenantId, selectedCategory, searchQuery]);
+  }, [tenantId, tenantSlug, selectedCategory, searchQuery, onTenantResolved, syncCartWithProducts]);
 
   const formatPrice = (cents: number, currency = 'UZS') => {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: currency || 'UZS',
-    }).format((Number(cents) || 0) / 100);
+    const amount = (Number(cents) || 0) / 100;
+    const code = (currency || 'UZS').toUpperCase();
+    try {
+      return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: code,
+      }).format(amount);
+    } catch {
+      return `${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${code}`;
+    }
   };
 
   const activeCurrency = products[0]?.currency || 'UZS';
@@ -178,6 +202,10 @@ const StorefrontMain: React.FC<StorefrontMainProps> = ({ onSwitchToAdmin }) => {
 };
 
 export const App: React.FC = () => {
+  const initialCtx = getActiveTenantContext();
+  const [tenantId, setTenantId] = useState<string>(initialCtx.tenantId);
+  const [tenantSlug, setTenantSlug] = useState<string>(initialCtx.tenantSlug);
+
   const [mode, setMode] = useState<'storefront' | 'admin'>(() => {
     if (typeof window === 'undefined') return 'storefront';
     try {
@@ -187,6 +215,14 @@ export const App: React.FC = () => {
       return 'storefront';
     }
   });
+
+  const handleTenantResolved = useCallback((id: string, slug?: string) => {
+    setActiveTenantContext({ tenantId: id, tenantSlug: slug });
+    setTenantId(id);
+    if (slug) {
+      setTenantSlug(slug);
+    }
+  }, []);
 
   const handleModeChange = (newMode: 'storefront' | 'admin') => {
     setMode(newMode);
@@ -198,9 +234,14 @@ export const App: React.FC = () => {
   };
 
   return (
-    <CartProvider>
+    <CartProvider tenantId={tenantId || tenantSlug || null}>
       {mode === 'storefront' ? (
-        <StorefrontMain onSwitchToAdmin={() => handleModeChange('admin')} />
+        <StorefrontMain
+          tenantId={tenantId}
+          tenantSlug={tenantSlug}
+          onTenantResolved={handleTenantResolved}
+          onSwitchToAdmin={() => handleModeChange('admin')}
+        />
       ) : (
         <AdminDashboard mode={mode} setMode={handleModeChange} />
       )}
