@@ -93,7 +93,7 @@ router.post('/import', upload.single('file'), async (req: Request, res: Response
     const result = await catalogImportService.importCatalogFromBuffer(
       tenantId,
       req.file.buffer,
-      ext
+      { maxRows: 5000 }
     );
     return res.json(result);
   } catch (err) {
@@ -118,7 +118,7 @@ router.get('/:id', validateUUID, async (req: Request, res: Response) => {
   }
 });
 
-router.post('/', validateUUID, async (req: Request, res: Response) => {
+router.post('/', async (req: Request, res: Response) => {
   try {
     const tenantId = requireTenantId(req, res);
     if (!tenantId) return;
