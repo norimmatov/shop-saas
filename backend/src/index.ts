@@ -1,8 +1,9 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { config } from './config/index.js';
+import pool from './db/pool.js';
 import tenantRoutes from './routes/tenantRoutes.js';
-import { tenantContextMiddleware } from './middleware/tenantContext.js';
+import { createTenantContextMiddleware } from './middleware/tenantContext.js';
 import productRoutes from './routes/productRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
 import { initBot, startBot, stopBot } from './bot/botService.js';
@@ -34,7 +35,13 @@ app.use(
   cors({
     origin: allowedOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-    allowedHeaders: ['Content-Type', 'X-Tenant-ID', 'X-Tenant-Slug', 'X-Telegram-Init-Data', 'Authorization'],
+    allowedHeaders: [
+      'Content-Type',
+      'X-Tenant-ID',
+      'X-Tenant-Slug',
+      'X-Telegram-Init-Data',
+      'Authorization',
+    ],
     credentials: true,
     maxAge: 86400,
   })
@@ -42,10 +49,20 @@ app.use(
 
 app.use(express.json({ limit: '100kb' }));
 
-// Global (module-level) in-memory rate limit store
+// Global (module-level) in-memory rate limit store with periodic cleanup
 const rateLimitStore = new Map<string, { count: number; timestamp: number }>();
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 100;
+
+const cleanupInterval = setInterval(() => {
+  const cutoff = Date.now() - RATE_LIMIT_WINDOW_MS;
+  for (const [key, entry] of rateLimitStore.entries()) {
+    if (entry.timestamp <= cutoff) {
+      rateLimitStore.delete(key);
+    }
+  }
+}, RATE_LIMIT_WINDOW_MS);
+cleanupInterval.unref?.();
 
 const rateLimitMiddleware = (req: Request, res: Response, next: NextFunction) => {
   const ip = req.ip || req.socket?.remoteAddress || 'unknown';
@@ -68,6 +85,32 @@ const rateLimitMiddleware = (req: Request, res: Response, next: NextFunction) =>
   entry.count += 1;
   return next();
 };
+
+const tenantContextMiddleware = createTenantContextMiddleware(async ({ id, slug }) => {
+  if (id) {
+    const { rows } = await pool.query<{ id: string; slug: string; status: string }>(
+      'SELECT id, slug, status FROM tenants WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    const tenant = rows[0];
+    return tenant
+      ? { id: tenant.id, slug: tenant.slug, isActive: tenant.status === 'active' }
+      : null;
+  }
+
+  if (slug) {
+    const { rows } = await pool.query<{ id: string; slug: string; status: string }>(
+      'SELECT id, slug, status FROM tenants WHERE slug = $1 LIMIT 1',
+      [slug]
+    );
+    const tenant = rows[0];
+    return tenant
+      ? { id: tenant.id, slug: tenant.slug, isActive: tenant.status === 'active' }
+      : null;
+  }
+
+  return null;
+});
 
 app.get('/health', (req: Request, res: Response) => {
   res.json({ status: 'ok', service: 'telegram-shop-saas-backend', timestamp: new Date() });
@@ -94,6 +137,7 @@ const server = app.listen(config.port, async () => {
 });
 
 const shutdown = async () => {
+  clearInterval(cleanupInterval);
   try {
     await stopBot();
   } finally {
