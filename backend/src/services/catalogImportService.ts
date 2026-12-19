@@ -1,11 +1,13 @@
-import pool from '../db/pool.js';
+import type { PoolClient } from 'pg';
 import * as XLSX from 'xlsx';
+import pool from '../db/pool.js';
 import { Product } from './productService.js';
 
 export interface ImportResult {
   importedCount: number;
   updatedCount: number;
   failedRows: Array<{ row: number; reason: string }>;
+  truncated?: boolean;
 }
 
 export interface ImportOptions {
@@ -13,12 +15,38 @@ export interface ImportOptions {
   maxRows?: number;
 }
 
-const FORMULA_PREFIX_REGEX = /^[=+\-@]/;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Boshidagi bo'shliq/control belgilardan keyin keluvchi =, +, -, @, tab, CR/LF ni olib tashlaydi
+const LEADING_FORMULA_REGEX = /^[\s\u0000-\u001f]*[=+\-@\t\r\n]+/;
 
 function sanitizeCellString(value: unknown): string {
   if (value === undefined || value === null) return '';
-  const cleaned = String(value).replace(FORMULA_PREFIX_REGEX, '').trim();
+  const cleaned = String(value)
+    .replace(LEADING_FORMULA_REGEX, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+    .trim();
   return cleaned;
+}
+
+function sanitizeImageUrl(raw: string): { url?: string; error?: string } {
+  if (!raw) return { url: undefined };
+
+  // Nisbiy yo'llar (masalan /uploads/sku.png) faqat // bilan boshlanmasa ruxsat etiladi
+  if (raw.startsWith('/') && !raw.startsWith('//')) {
+    return { url: raw };
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { url: parsed.toString() };
+    }
+    return { error: `Unsupported image_url protocol: ${parsed.protocol}` };
+  } catch {
+    return { error: 'Invalid image_url format' };
+  }
 }
 
 function findColumnValue(row: Record<string, unknown>, keys: string[]): unknown {
@@ -129,7 +157,12 @@ function mapRowToProduct(
 
   const description = sanitizeCellString(findColumnValue(row, ['description', 'desc', 'summary']));
   const category = sanitizeCellString(findColumnValue(row, ['category', 'type']));
-  const imageUrl = sanitizeCellString(findColumnValue(row, ['image_url', 'image', 'img']));
+  const rawImageUrl = sanitizeCellString(findColumnValue(row, ['image_url', 'image', 'img']));
+  const imageCheck = sanitizeImageUrl(rawImageUrl);
+  if (imageCheck.error) {
+    return { error: imageCheck.error };
+  }
+
   const rawCurrency = sanitizeCellString(findColumnValue(row, ['currency']));
   const currency = rawCurrency ? rawCurrency.toUpperCase() : defaultCurrency;
   const isActive = parseBooleanValue(
@@ -146,13 +179,14 @@ function mapRowToProduct(
       currency,
       stock_quantity: stockResult.stockQuantity,
       category: category || undefined,
-      image_url: imageUrl || undefined,
+      image_url: imageCheck.url,
       is_active: isActive,
     },
   };
 }
 
 async function upsertProduct(
+  client: PoolClient,
   tenantId: string,
   p: Partial<Product>
 ): Promise<'inserted' | 'updated'> {
@@ -186,7 +220,7 @@ async function upsertProduct(
     p.is_active ?? true,
   ];
 
-  const { rows } = await pool.query(query, values);
+  const { rows } = await client.query<{ inserted: boolean }>(query, values);
   return rows[0].inserted ? 'inserted' : 'updated';
 }
 
@@ -195,6 +229,10 @@ export const importCatalogFromBuffer = async (
   buffer: Buffer,
   options: ImportOptions = {}
 ): Promise<ImportResult> => {
+  if (!UUID_REGEX.test(tenantId)) {
+    throw new Error('Invalid tenantId format');
+  }
+
   const maxRows = options.maxRows ?? 5000;
   const defaultCurrency = (options.defaultCurrency || 'UZS').toUpperCase();
 
@@ -206,6 +244,7 @@ export const importCatalogFromBuffer = async (
     importedCount: 0,
     updatedCount: 0,
     failedRows: [],
+    truncated: false,
   };
 
   if (!worksheet) {
@@ -214,33 +253,58 @@ export const importCatalogFromBuffer = async (
   }
 
   const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { defval: '' });
+  if (rows.length > maxRows) {
+    result.truncated = true;
+  }
   const limitedRows = rows.slice(0, maxRows);
 
-  for (let i = 0; i < limitedRows.length; i++) {
-    const rowNumber = i + 2;
-    try {
-      const { product, error } = mapRowToProduct(limitedRows[i], defaultCurrency);
-      if (error || !product) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [tenantId]);
+
+    for (let i = 0; i < limitedRows.length; i++) {
+      const rowNumber = i + 2;
+      try {
+        const { product, error } = mapRowToProduct(limitedRows[i], defaultCurrency);
+        if (error || !product) {
+          result.failedRows.push({
+            row: rowNumber,
+            reason: error || 'Invalid product row',
+          });
+          continue;
+        }
+
+        await client.query('SAVEPOINT row_upsert');
+        try {
+          const outcome = await upsertProduct(client, tenantId, product);
+          await client.query('RELEASE SAVEPOINT row_upsert');
+          if (outcome === 'inserted') {
+            result.importedCount++;
+          } else {
+            result.updatedCount++;
+          }
+        } catch (dbErr: any) {
+          await client.query('ROLLBACK TO SAVEPOINT row_upsert').catch(() => {});
+          result.failedRows.push({
+            row: rowNumber,
+            reason: dbErr?.message || 'Database error during row upsert',
+          });
+        }
+      } catch (err: any) {
         result.failedRows.push({
           row: rowNumber,
-          reason: error || 'Invalid product row',
+          reason: err?.message || 'Unknown error during row processing',
         });
-        continue;
       }
-
-      const outcome = await upsertProduct(tenantId, product);
-      if (outcome === 'inserted') {
-        result.importedCount++;
-      } else {
-        result.updatedCount++;
-      }
-    } catch (err: any) {
-      result.failedRows.push({
-        row: rowNumber,
-        reason: err?.message || 'Unknown error during row processing',
-      });
     }
-  }
 
-  return result;
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 };
