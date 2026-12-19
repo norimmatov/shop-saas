@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { X, Trash2, Plus, Minus, ShoppingBag, ArrowRight } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { createOrder } from '../services/apiClient';
@@ -21,13 +21,36 @@ export const CartDrawer: React.FC = () => {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
-  const formatPrice = (cents: number, currency = 'UZS') => {
-    const safeCurrency = currency || 'UZS';
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: safeCurrency,
-    }).format((Number(cents) || 0) / 100);
-  };
+  const formatPrice = useCallback((cents: number, currency = 'UZS') => {
+    const amount = (Number(cents) || 0) / 100;
+    const code = (currency || 'UZS').toUpperCase();
+    try {
+      return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: code,
+      }).format(amount);
+    } catch {
+      return `${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${code}`;
+    }
+  }, []);
+
+  const handleClose = useCallback(() => {
+    if (checkoutLoading) return;
+    setOrder(null);
+    setCheckoutError(null);
+    setIsCartOpen(false);
+  }, [checkoutLoading, setIsCartOpen]);
+
+  useEffect(() => {
+    if (!isCartOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isCartOpen, handleClose]);
 
   if (!isCartOpen) return null;
 
@@ -38,13 +61,8 @@ export const CartDrawer: React.FC = () => {
   );
   const activeCurrency = cart[0]?.product?.currency || 'UZS';
 
-  const handleClose = () => {
-    setOrder(null);
-    setCheckoutError(null);
-    setIsCartOpen(false);
-  };
-
   const handleDecreaseQty = (productId: string, currentQty: number) => {
+    if (checkoutLoading) return;
     if (currentQty <= 1) {
       removeFromCart(productId);
     } else {
@@ -52,8 +70,14 @@ export const CartDrawer: React.FC = () => {
     }
   };
 
+  const handleIncreaseQty = (productId: string, currentQty: number, stockQuantity?: number) => {
+    if (checkoutLoading) return;
+    if (typeof stockQuantity === 'number' && currentQty >= stockQuantity) return;
+    updateQuantity(productId, currentQty + 1);
+  };
+
   const submitOrder = async () => {
-    if (cart.length === 0) return;
+    if (cart.length === 0 || checkoutLoading) return;
 
     setCheckoutLoading(true);
     setCheckoutError(null);
@@ -70,14 +94,21 @@ export const CartDrawer: React.FC = () => {
       setCustomerNote('');
       clearCart();
     } catch (err: any) {
-      setCheckoutError(err?.message || 'Buyurtma yaratishda xatolik yuz berdi. Qayta urinib ko‘ring.');
+      setCheckoutError(
+        err?.message || 'Buyurtma yaratishda xatolik yuz berdi. Qayta urinib ko‘ring.'
+      );
     } finally {
       setCheckoutLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 overflow-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Savatingiz"
+    >
       <div
         className="absolute inset-0 bg-black/50 backdrop-blur-xs transition-opacity"
         onClick={handleClose}
@@ -95,8 +126,11 @@ export const CartDrawer: React.FC = () => {
               </span>
             </div>
             <button
+              type="button"
               onClick={handleClose}
-              className="p-1.5 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition"
+              disabled={checkoutLoading}
+              aria-label="Savatni yopish"
+              className="p-1.5 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition disabled:opacity-50"
             >
               <X className="w-5 h-5" />
             </button>
@@ -125,6 +159,7 @@ export const CartDrawer: React.FC = () => {
                   Jami: {formatPrice(order.total_cents, order.currency || 'UZS')}
                 </p>
                 <button
+                  type="button"
                   onClick={handleClose}
                   className="px-5 py-2.5 bg-green-600 text-white rounded-xl text-xs font-medium hover:bg-green-700 transition"
                 >
@@ -139,6 +174,7 @@ export const CartDrawer: React.FC = () => {
                   Boshlash uchun katalogdan mahsulot qo‘shing.
                 </p>
                 <button
+                  type="button"
                   onClick={handleClose}
                   className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-xs font-medium hover:bg-blue-700 transition"
                 >
@@ -150,78 +186,99 @@ export const CartDrawer: React.FC = () => {
                 <div className="flex justify-between items-center pb-2">
                   <span className="text-xs text-gray-400">Tanlangan mahsulotlar</span>
                   <button
+                    type="button"
                     onClick={clearCart}
-                    className="text-xs text-red-500 hover:text-red-700 font-medium flex items-center space-x-1"
+                    disabled={checkoutLoading}
+                    className="text-xs text-red-500 hover:text-red-700 font-medium flex items-center space-x-1 disabled:opacity-50"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Tozalash</span>
                   </button>
                 </div>
 
-                {cart.map((item) => (
-                  <div
-                    key={item.product_id}
-                    className="flex items-center space-x-3 bg-gray-50 p-3 rounded-2xl border border-gray-100"
-                  >
-                    <div className="w-16 h-16 bg-white rounded-xl overflow-hidden flex-shrink-0 border border-gray-100">
-                      {item.product.image_url ? (
-                        <img
-                          src={item.product.image_url}
-                          alt={item.product.title}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-gray-300">
-                          <ShoppingBag className="w-6 h-6" />
-                        </div>
-                      )}
-                    </div>
+                {cart.map((item) => {
+                  const stockQty = item.product?.stock_quantity;
+                  const isAtStockLimit =
+                    typeof stockQty === 'number' && item.quantity >= stockQty;
 
-                    <div className="flex-1 min-w-0">
-                      <h4 className="font-medium text-gray-800 text-xs truncate">
-                        {item.product.title}
-                      </h4>
-                      <p className="text-xs font-bold text-gray-900 mt-0.5">
-                        {formatPrice(item.unit_price_cents, item.product.currency)}
-                      </p>
+                  return (
+                    <div
+                      key={item.product_id}
+                      className="flex items-center space-x-3 bg-gray-50 p-3 rounded-2xl border border-gray-100"
+                    >
+                      <div className="w-16 h-16 bg-white rounded-xl overflow-hidden flex-shrink-0 border border-gray-100">
+                        {item.product.image_url ? (
+                          <img
+                            src={item.product.image_url}
+                            alt={item.product.title}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-gray-300">
+                            <ShoppingBag className="w-6 h-6" />
+                          </div>
+                        )}
+                      </div>
 
-                      <div className="flex items-center space-x-2 mt-2">
-                        <div className="flex items-center border border-gray-200 bg-white rounded-lg overflow-hidden">
+                      <div className="flex-1 min-w-0">
+                        <h4 className="font-medium text-gray-800 text-xs truncate">
+                          {item.product.title}
+                        </h4>
+                        <p className="text-xs font-bold text-gray-900 mt-0.5">
+                          {formatPrice(item.unit_price_cents, item.product.currency)}
+                        </p>
+
+                        <div className="flex items-center space-x-2 mt-2">
+                          <div className="flex items-center border border-gray-200 bg-white rounded-lg overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => handleDecreaseQty(item.product_id, item.quantity)}
+                              disabled={checkoutLoading}
+                              aria-label="Miqdorni kamaytirish"
+                              className="p-1 text-gray-500 hover:bg-gray-100 transition disabled:opacity-40"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <span className="px-2.5 text-xs font-semibold text-gray-800">
+                              {item.quantity}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleIncreaseQty(item.product_id, item.quantity, stockQty)
+                              }
+                              disabled={checkoutLoading || isAtStockLimit}
+                              aria-label="Miqdorni oshirish"
+                              title={isAtStockLimit ? 'Maksimal zaxira chegarasi' : undefined}
+                              className="p-1 text-gray-500 hover:bg-gray-100 transition disabled:opacity-40"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+
                           <button
-                            onClick={() => handleDecreaseQty(item.product_id, item.quantity)}
-                            className="p-1 text-gray-500 hover:bg-gray-100 transition"
+                            type="button"
+                            onClick={() => removeFromCart(item.product_id)}
+                            disabled={checkoutLoading}
+                            aria-label="Mahsulotni o'chirish"
+                            className="text-gray-400 hover:text-red-500 p-1 transition disabled:opacity-40"
                           >
-                            <Minus className="w-3 h-3" />
-                          </button>
-                          <span className="px-2.5 text-xs font-semibold text-gray-800">
-                            {item.quantity}
-                          </span>
-                          <button
-                            onClick={() => updateQuantity(item.product_id, item.quantity + 1)}
-                            className="p-1 text-gray-500 hover:bg-gray-100 transition"
-                          >
-                            <Plus className="w-3 h-3" />
+                            <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
-
-                        <button
-                          onClick={() => removeFromCart(item.product_id)}
-                          className="text-gray-400 hover:text-red-500 p-1 transition"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 <div className="pt-2">
                   <textarea
                     value={customerNote}
                     onChange={(e) => setCustomerNote(e.target.value)}
+                    disabled={checkoutLoading}
                     placeholder="Buyurtma uchun izoh (ixtiyoriy)..."
                     rows={2}
-                    className="w-full px-3 py-2 text-xs border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    className="w-full px-3 py-2 text-xs border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/30 disabled:bg-gray-50"
                   />
                 </div>
               </>
@@ -237,6 +294,7 @@ export const CartDrawer: React.FC = () => {
               </div>
 
               <button
+                type="button"
                 onClick={submitOrder}
                 className="w-full py-3.5 bg-blue-600 text-white rounded-xl font-semibold text-sm hover:bg-blue-700 active:scale-[0.98] transition flex items-center justify-center space-x-2 shadow-lg shadow-blue-500/25 disabled:opacity-60"
                 disabled={checkoutLoading}
