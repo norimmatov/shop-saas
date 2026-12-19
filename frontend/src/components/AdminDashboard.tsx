@@ -1,15 +1,25 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Product, Tenant } from '../types';
-import { fetchProducts, fetchTenantInfo, getActiveTenantId } from '../services/apiClient';
+import {
+  apiClient,
+  fetchProducts,
+  fetchTenantInfo,
+  getActiveTenantContext,
+  setActiveTenantContext,
+} from '../services/apiClient';
 import { useCart } from '../context/CartContext';
 import { Catalog } from './Catalog';
 import { CartDrawer } from './CartDrawer';
+
+type TenantPlan = 'free' | 'starter' | 'pro' | 'enterprise';
 
 export const AdminDashboard: React.FC<{
   mode: 'storefront' | 'admin';
   setMode: (m: 'storefront' | 'admin') => void;
 }> = ({ mode, setMode }) => {
-  const [tenantId, setTenantId] = useState<string>(getActiveTenantId());
+  const initialCtx = getActiveTenantContext();
+  const [tenantId, setTenantId] = useState<string>(initialCtx.tenantId);
+  const [tenantSlug, setTenantSlug] = useState<string>(initialCtx.tenantSlug);
   const [tenant, setTenant] = useState<Tenant | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -21,7 +31,7 @@ export const AdminDashboard: React.FC<{
     name: string;
     slug: string;
     owner_telegram_id: string;
-    plan: 'free' | 'pro' | 'enterprise';
+    plan: TenantPlan;
   }>({
     name: '',
     slug: '',
@@ -31,29 +41,49 @@ export const AdminDashboard: React.FC<{
   const [showImportModal, setShowImportModal] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
 
-  const { totalItems, subtotalCents, setIsCartOpen } = useCart();
+  const { totalItems, subtotalCents, setIsCartOpen, syncCartWithProducts } = useCart();
 
-  const loadStoreAndProducts = async (activeTenantId: string, query: string, category: string) => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const [tenantData, productData] = await Promise.all([
-        fetchTenantInfo(activeTenantId),
-        fetchProducts(category !== 'All' ? category : undefined, query || undefined),
-      ]);
-      setTenant(tenantData);
-      setProducts(Array.isArray(productData) ? productData : []);
-    } catch (err: any) {
-      console.error('Failed to load store data:', err);
-      setError(err?.message || 'Failed to connect to store backend');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const loadStoreAndProducts = useCallback(
+    async (activeId: string, activeSlug: string, query: string, category: string) => {
+      const identifier = activeId || activeSlug;
+      if (!identifier) {
+        setError('Tenant ID or slug is missing. Open the Mini App via /start <slug>.');
+        return;
+      }
+
+      setIsLoading(true);
+      setError(null);
+      try {
+        const tenantData = await fetchTenantInfo(identifier);
+        setTenant(tenantData);
+        if (tenantData.id && tenantData.id !== activeId) {
+          setTenantId(tenantData.id);
+        }
+        if (tenantData.slug && tenantData.slug !== activeSlug) {
+          setTenantSlug(tenantData.slug);
+        }
+
+        const productData = await fetchProducts(
+          category !== 'All' ? category : undefined,
+          query || undefined,
+          { tenantId: tenantData.id, tenantSlug: tenantData.slug }
+        );
+        const list = Array.isArray(productData) ? productData : [];
+        setProducts(list);
+        syncCartWithProducts(list);
+      } catch (err: any) {
+        console.error('Failed to load store data:', err);
+        setError(err?.message || 'Failed to connect to store backend');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [syncCartWithProducts]
+  );
 
   useEffect(() => {
-    void loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
-  }, [tenantId, mode, searchQuery, selectedCategory]);
+    void loadStoreAndProducts(tenantId, tenantSlug, searchQuery, selectedCategory);
+  }, [tenantId, tenantSlug, mode, searchQuery, selectedCategory, loadStoreAndProducts]);
 
   const categories = useMemo(() => {
     const unique = new Set<string>(['All']);
@@ -64,41 +94,36 @@ export const AdminDashboard: React.FC<{
   }, [products]);
 
   const handleSaveTenant = async () => {
-    if (!newTenant.name.trim() || !newTenant.slug.trim() || !newTenant.owner_telegram_id.trim()) {
-      setError('All fields are required: name, slug, owner_telegram_id');
+    if (!newTenant.name.trim() || !newTenant.slug.trim()) {
+      setError('name and slug are required');
       return;
     }
 
     setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/v1/tenants', {
+      const data = await apiClient<{ data?: Tenant }>('/tenants', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
         body: JSON.stringify({
           name: newTenant.name.trim(),
           slug: newTenant.slug.trim().toLowerCase(),
-          owner_telegram_id: newTenant.owner_telegram_id.trim(),
+          // Agar initData bo'lsa, backend baribir owner_telegram_id ni initData dan oladi
+          owner_telegram_id: newTenant.owner_telegram_id.trim() || undefined,
           plan: newTenant.plan || 'free',
           settings_json: {},
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data?.message || data?.error || 'Failed to create tenant');
-        return;
-      }
 
-      const createdId = data?.data?.id;
+      const created = data?.data;
       setShowCreateTenant(false);
       setNewTenant({ name: '', slug: '', owner_telegram_id: '', plan: 'free' });
 
-      if (typeof createdId === 'string' && createdId.length > 0 && createdId !== tenantId) {
-        setTenantId(createdId);
+      if (created?.id) {
+        setActiveTenantContext({ tenantId: created.id, tenantSlug: created.slug });
+        setTenantId(created.id);
+        setTenantSlug(created.slug ?? '');
       } else {
-        await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
+        await loadStoreAndProducts(tenantId, tenantSlug, searchQuery, selectedCategory);
       }
     } catch (err: any) {
       setError(err?.message || 'Failed to create tenant');
@@ -111,12 +136,10 @@ export const AdminDashboard: React.FC<{
     setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/v1/products', {
+      await apiClient('/products', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Tenant-ID': tenantId,
-        },
+        tenantId,
+        tenantSlug,
         body: JSON.stringify({
           sku: `MN-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
           title: 'New Product',
@@ -128,13 +151,8 @@ export const AdminDashboard: React.FC<{
           image_url: 'https://placehold.co/400x400?text=Product',
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data?.message || data?.error || 'Failed to create product');
-        return;
-      }
 
-      await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
+      await loadStoreAndProducts(tenantId, tenantSlug, searchQuery, selectedCategory);
     } catch (err: any) {
       setError(err?.message || 'Failed to create product');
     } finally {
@@ -157,22 +175,16 @@ export const AdminDashboard: React.FC<{
       const formData = new FormData();
       formData.append('file', importFile);
 
-      const response = await fetch('/api/v1/products/import', {
+      await apiClient('/products/import', {
         method: 'POST',
-        headers: {
-          'X-Tenant-ID': tenantId,
-        },
+        tenantId,
+        tenantSlug,
         body: formData,
       });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data?.message || data?.error || 'Failed to import catalog');
-        return;
-      }
 
       setShowImportModal(false);
       setImportFile(null);
-      await loadStoreAndProducts(tenantId, searchQuery, selectedCategory);
+      await loadStoreAndProducts(tenantId, tenantSlug, searchQuery, selectedCategory);
     } catch (err: any) {
       setError(err?.message || 'Failed to import catalog');
     } finally {
@@ -256,9 +268,21 @@ export const AdminDashboard: React.FC<{
                   <input
                     value={newTenant.owner_telegram_id}
                     onChange={(e) => setNewTenant({ ...newTenant, owner_telegram_id: e.target.value })}
-                    placeholder="Owner Telegram ID"
+                    placeholder="Owner Telegram ID (optional inside Telegram)"
                     className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
                   />
+                  <select
+                    value={newTenant.plan}
+                    onChange={(e) =>
+                      setNewTenant({ ...newTenant, plan: e.target.value as TenantPlan })
+                    }
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
+                  >
+                    <option value="free">Free</option>
+                    <option value="starter">Starter</option>
+                    <option value="pro">Pro</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
                   <div className="flex justify-end space-x-2">
                     <button
                       onClick={() => setShowCreateTenant(false)}
@@ -277,8 +301,8 @@ export const AdminDashboard: React.FC<{
               )}
 
               <div className="text-xs text-gray-500">
-                <p>Tenant ID: {tenantId}</p>
-                <p>Slug: {tenant?.slug || 'N/A'}</p>
+                <p>Tenant ID: {tenantId || 'N/A'}</p>
+                <p>Slug: {tenant?.slug || tenantSlug || 'N/A'}</p>
                 <p>Name: {tenant?.name || 'N/A'}</p>
               </div>
             </div>
