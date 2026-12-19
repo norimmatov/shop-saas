@@ -18,6 +18,8 @@ declare global {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 export const isValidUuid = (value: string): boolean => UUID_REGEX.test(value);
 
 const getFirstString = (val: unknown): string | undefined => {
@@ -38,9 +40,12 @@ export interface TenantLookup {
   isActive?: boolean;
 }
 
-export const createTenantContextMiddleware = (
-  resolveTenant?: (identifier: { id?: string; slug?: string }) => Promise<TenantLookup | null>
-) => {
+export type TenantResolver = (identifier: {
+  id?: string;
+  slug?: string;
+}) => Promise<TenantLookup | null>;
+
+export const createTenantContextMiddleware = (resolveTenant?: TenantResolver) => {
   return async (req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/health' || req.path === '/api/v1/health') {
       return next();
@@ -49,14 +54,15 @@ export const createTenantContextMiddleware = (
     const rawId =
       getFirstString(req.headers['x-tenant-id']) ??
       getFirstString(req.query.tenant_id);
-    const rawSlug =
-      getFirstString(req.headers['x-tenant-slug']) ??
+    const rawSlug = getFirstString(req.headers['x-tenant-slug']) ??
       getFirstString(req.query.tenant_slug);
+    const normalizedSlug = rawSlug ? rawSlug.toLowerCase() : undefined;
 
-    if (!rawId && !rawSlug) {
+    if (!rawId && !normalizedSlug) {
       return res.status(400).json({
         error: 'TENANT_CONTEXT_MISSING',
-        message: 'X-Tenant-ID / X-Tenant-Slug header or tenant_id query parameter is required.',
+        message:
+          'X-Tenant-ID / X-Tenant-Slug header or tenant_id / tenant_slug query parameter is required.',
       });
     }
 
@@ -67,9 +73,23 @@ export const createTenantContextMiddleware = (
       });
     }
 
+    if (normalizedSlug && !SLUG_REGEX.test(normalizedSlug)) {
+      return res.status(400).json({
+        error: 'INVALID_TENANT_SLUG',
+        message: 'Tenant slug must contain lowercase letters, numbers, and hyphens.',
+      });
+    }
+
+    if (!resolveTenant && !rawId) {
+      return res.status(500).json({
+        error: 'TENANT_RESOLVER_NOT_CONFIGURED',
+        message: 'Tenant resolver is required to resolve tenant_slug to UUID.',
+      });
+    }
+
     if (resolveTenant) {
       try {
-        const tenant = await resolveTenant({ id: rawId, slug: rawSlug });
+        const tenant = await resolveTenant({ id: rawId, slug: normalizedSlug });
         if (!tenant) {
           return res.status(404).json({
             error: 'TENANT_NOT_FOUND',
@@ -82,23 +102,27 @@ export const createTenantContextMiddleware = (
             message: 'Tenant is inactive.',
           });
         }
+        if (rawId && tenant.id !== rawId) {
+          return res.status(400).json({
+            error: 'TENANT_MISMATCH',
+            message: 'Tenant ID and slug do not match the same tenant.',
+          });
+        }
+
         req.tenantId = tenant.id;
-        req.tenantSlug = tenant.slug ?? rawSlug;
+        req.tenantSlug = tenant.slug ?? normalizedSlug;
+        res.setHeader('X-Tenant-ID', tenant.id);
         return next();
       } catch (err) {
         return next(err);
       }
     }
 
+    req.tenantId = rawId;
+    req.tenantSlug = normalizedSlug;
     if (rawId) {
-      req.tenantId = rawId;
+      res.setHeader('X-Tenant-ID', rawId);
     }
-    if (rawSlug) {
-      req.tenantSlug = rawSlug;
-    }
-
     return next();
   };
 };
-
-export const tenantContextMiddleware = createTenantContextMiddleware();
