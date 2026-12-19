@@ -3,55 +3,108 @@ import { Product, Tenant } from '../types';
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+const TENANT_ID_STORAGE_KEY = 'shop_tenant_id';
+const TENANT_SLUG_STORAGE_KEY = 'shop_tenant_slug';
+
 export const isValidTenantUuid = (value: unknown): value is string =>
   typeof value === 'string' && UUID_REGEX.test(value.trim());
 
-export const getActiveTenantId = (): string => {
-  if (typeof window === 'undefined') return '';
+export const isValidTenantSlug = (value: unknown): value is string =>
+  typeof value === 'string' && SLUG_REGEX.test(value.trim().toLowerCase());
+
+export interface ActiveTenantContext {
+  tenantId: string;
+  tenantSlug: string;
+}
+
+export const setActiveTenantContext = (ctx: {
+  tenantId?: string | null;
+  tenantSlug?: string | null;
+}): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    const id = ctx.tenantId?.trim() ?? '';
+    const slug = ctx.tenantSlug?.trim().toLowerCase() ?? '';
+
+    if (id && UUID_REGEX.test(id)) {
+      localStorage.setItem(TENANT_ID_STORAGE_KEY, id);
+    } else if (ctx.tenantId === null) {
+      localStorage.removeItem(TENANT_ID_STORAGE_KEY);
+    }
+
+    if (slug && SLUG_REGEX.test(slug)) {
+      localStorage.setItem(TENANT_SLUG_STORAGE_KEY, slug);
+    } else if (ctx.tenantSlug === null) {
+      localStorage.removeItem(TENANT_SLUG_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+};
+
+export const getActiveTenantContext = (): ActiveTenantContext => {
+  if (typeof window === 'undefined') {
+    return { tenantId: '', tenantSlug: '' };
+  }
+
+  let tenantId = '';
+  let tenantSlug = '';
 
   const params = new URLSearchParams(window.location.search);
+  const idQuery = params.get('tenant_id')?.trim() ?? '';
+  const slugQuery = params.get('tenant_slug')?.trim().toLowerCase() ?? '';
 
-  const tenantIdQuery = params.get('tenant_id')?.trim();
-  if (tenantIdQuery && UUID_REGEX.test(tenantIdQuery)) {
-    try {
-      localStorage.setItem('shop_tenant_id', tenantIdQuery);
-    } catch {
-      // Ignore storage errors
-    }
-    return tenantIdQuery;
+  if (idQuery && UUID_REGEX.test(idQuery)) {
+    tenantId = idQuery;
+  }
+  if (slugQuery && SLUG_REGEX.test(slugQuery)) {
+    tenantSlug = slugQuery;
   }
 
   try {
     const tg = (window as unknown as {
       Telegram?: { WebApp?: { initDataUnsafe?: { start_param?: string } } };
     }).Telegram?.WebApp;
-    const startParam = tg?.initDataUnsafe?.start_param?.trim();
-    if (startParam && UUID_REGEX.test(startParam)) {
-      try {
-        localStorage.setItem('shop_tenant_id', startParam);
-      } catch {
-        // Ignore storage errors
+    const startParam = tg?.initDataUnsafe?.start_param?.trim() ?? '';
+    if (startParam) {
+      if (UUID_REGEX.test(startParam) && !tenantId) {
+        tenantId = startParam;
+      } else if (SLUG_REGEX.test(startParam.toLowerCase()) && !tenantSlug) {
+        tenantSlug = startParam.toLowerCase();
       }
-      return startParam;
     }
   } catch {
     // Ignore outside Telegram
   }
 
   try {
-    const savedTenant = localStorage.getItem('shop_tenant_id')?.trim();
-    if (savedTenant) {
-      if (UUID_REGEX.test(savedTenant)) {
-        return savedTenant;
+    const savedId = localStorage.getItem(TENANT_ID_STORAGE_KEY)?.trim() ?? '';
+    if (!tenantId && savedId) {
+      if (UUID_REGEX.test(savedId)) {
+        tenantId = savedId;
+      } else {
+        localStorage.removeItem(TENANT_ID_STORAGE_KEY);
       }
-      localStorage.removeItem('shop_tenant_id');
+    }
+
+    const savedSlug = localStorage.getItem(TENANT_SLUG_STORAGE_KEY)?.trim().toLowerCase() ?? '';
+    if (!tenantSlug && savedSlug && SLUG_REGEX.test(savedSlug)) {
+      tenantSlug = savedSlug;
     }
   } catch {
     // Ignore storage errors
   }
 
-  return '';
+  if (tenantId || tenantSlug) {
+    setActiveTenantContext({ tenantId: tenantId || undefined, tenantSlug: tenantSlug || undefined });
+  }
+
+  return { tenantId, tenantSlug };
 };
+
+export const getActiveTenantId = (): string => getActiveTenantContext().tenantId;
 
 const getTelegramInitData = (): string => {
   if (typeof window === 'undefined') return '';
@@ -75,18 +128,24 @@ const getApiBaseUrl = (): string => {
 
 interface FetchOptions extends RequestInit {
   tenantId?: string;
+  tenantSlug?: string;
 }
 
 export const apiClient = async <T>(
   endpoint: string,
   options: FetchOptions = {}
 ): Promise<T> => {
-  const tenantId = (options.tenantId ?? getActiveTenantId()).trim();
+  const active = getActiveTenantContext();
+  const tenantId = (options.tenantId ?? active.tenantId).trim();
+  const tenantSlug = (options.tenantSlug ?? active.tenantSlug).trim().toLowerCase();
   const initData = getTelegramInitData();
 
   const headers = new Headers(options.headers || {});
-  if (tenantId) {
+  if (tenantId && UUID_REGEX.test(tenantId)) {
     headers.set('X-Tenant-ID', tenantId);
+  }
+  if (tenantSlug && SLUG_REGEX.test(tenantSlug) && !headers.has('X-Tenant-Slug')) {
+    headers.set('X-Tenant-Slug', tenantSlug);
   }
   if (initData && !headers.has('X-Telegram-Init-Data')) {
     headers.set('X-Telegram-Init-Data', initData);
@@ -102,6 +161,11 @@ export const apiClient = async <T>(
     ...options,
     headers,
   });
+
+  const resolvedId = response.headers.get('X-Tenant-ID')?.trim();
+  if (resolvedId && UUID_REGEX.test(resolvedId)) {
+    setActiveTenantContext({ tenantId: resolvedId });
+  }
 
   if (!response.ok) {
     let errorMessage = `API Error: ${response.status} ${response.statusText}`;
@@ -123,7 +187,8 @@ export const apiClient = async <T>(
 
 export const fetchProducts = async (
   category?: string,
-  search?: string
+  search?: string,
+  tenantOverride?: { tenantId?: string; tenantSlug?: string }
 ): Promise<Product[]> => {
   const params = new URLSearchParams();
   if (category && category !== 'All') {
@@ -134,25 +199,34 @@ export const fetchProducts = async (
   }
 
   const queryStr = params.toString() ? `?${params.toString()}` : '';
-  return apiClient<Product[]>(`/products${queryStr}`);
+  return apiClient<Product[]>(`/products${queryStr}`, {
+    tenantId: tenantOverride?.tenantId,
+    tenantSlug: tenantOverride?.tenantSlug,
+  });
 };
 
-export const fetchTenantInfo = async (tenantId: string): Promise<Tenant> => {
-  const trimmedId = (tenantId || '').trim();
-  if (!trimmedId) {
-    throw new Error('Tenant ID is required');
+export const fetchTenantInfo = async (slugOrId: string): Promise<Tenant> => {
+  const trimmed = (slugOrId || '').trim();
+  if (!trimmed) {
+    throw new Error('Tenant ID or slug is required');
   }
 
+  const isUuid = UUID_REGEX.test(trimmed);
   const payload = await apiClient<{ data?: Tenant } | Tenant>(
-    `/tenants/${encodeURIComponent(trimmedId)}`,
-    { tenantId: trimmedId }
+    `/tenants/${encodeURIComponent(trimmed)}`,
+    isUuid ? { tenantId: trimmed } : { tenantSlug: trimmed.toLowerCase() }
   );
 
-  if (payload && typeof payload === 'object' && 'data' in payload && payload.data) {
-    return payload.data;
+  const tenant =
+    payload && typeof payload === 'object' && 'data' in payload && payload.data
+      ? payload.data
+      : (payload as Tenant);
+
+  if (tenant?.id || tenant?.slug) {
+    setActiveTenantContext({ tenantId: tenant.id, tenantSlug: tenant.slug });
   }
 
-  return payload as Tenant;
+  return tenant;
 };
 
 export interface CreateOrderPayload {
@@ -185,10 +259,13 @@ export interface CreatedOrder {
 }
 
 export const createOrder = async (
-  payload: CreateOrderPayload
+  payload: CreateOrderPayload,
+  tenantOverride?: { tenantId?: string; tenantSlug?: string }
 ): Promise<CreatedOrder> => {
   return apiClient<CreatedOrder>('/orders', {
     method: 'POST',
     body: JSON.stringify(payload),
+    tenantId: tenantOverride?.tenantId,
+    tenantSlug: tenantOverride?.tenantSlug,
   });
 };
