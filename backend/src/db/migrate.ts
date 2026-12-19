@@ -1,19 +1,16 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import pool from './pool.js';
 
 dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 function resolveMigrationsDir(): string {
   const candidates = [
     path.resolve(__dirname, '../../../database/migrations'),
     path.resolve(__dirname, '../../database/migrations'),
     path.resolve(process.cwd(), 'database/migrations'),
+    path.resolve(process.cwd(), '../database/migrations'),
   ];
 
   for (const candidate of candidates) {
