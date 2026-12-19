@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import { Product } from '../types';
 
 export interface CartItem {
@@ -14,6 +14,7 @@ interface CartContextType {
   addToCart: (product: Product, quantity?: number) => void;
   removeFromCart: (productId: string) => void;
   updateQuantity: (productId: string, quantity: number) => void;
+  syncCartWithProducts: (products: Product[]) => void;
   clearCart: () => void;
   totalItems: number;
   subtotalCents: number;
@@ -21,8 +22,18 @@ interface CartContextType {
   setIsCartOpen: (open: boolean) => void;
 }
 
-const STORAGE_KEY = 'shop_cart';
+interface CartProviderProps {
+  tenantId?: string | null;
+  children: React.ReactNode;
+}
+
+const STORAGE_PREFIX = 'shop_cart';
 const CartContext = createContext<CartContextType | undefined>(undefined);
+
+function getStorageKey(tenantId?: string | null): string {
+  const normalized = typeof tenantId === 'string' && tenantId.trim() ? tenantId.trim() : 'default';
+  return `${STORAGE_PREFIX}:${normalized}`;
+}
 
 function clampToStock(desiredQty: number, stockQuantity?: number): number {
   const safeDesired = Math.floor(desiredQty);
@@ -33,84 +44,106 @@ function clampToStock(desiredQty: number, stockQuantity?: number): number {
   return safeDesired;
 }
 
-export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [cart, setCart] = useState<CartItem[]>(() => {
-    if (typeof window === 'undefined') return [];
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (!saved) return [];
-      const parsed = JSON.parse(saved);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (item): item is CartItem =>
-          item &&
-          typeof item.product_id === 'string' &&
-          typeof item.quantity === 'number' &&
-          item.quantity > 0 &&
-          typeof item.unit_price_cents === 'number' &&
-          item.product
-      );
-    } catch {
-      return [];
-    }
-  });
+function readCartFromStorage(storageKey: string, tenantId?: string | null): CartItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const saved = localStorage.getItem(storageKey);
+    if (!saved) return [];
+    const parsed = JSON.parse(saved);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is CartItem => {
+      if (
+        !item ||
+        typeof item.product_id !== 'string' ||
+        typeof item.quantity !== 'number' ||
+        !Number.isFinite(item.quantity) ||
+        item.quantity <= 0 ||
+        typeof item.unit_price_cents !== 'number' ||
+        !Number.isFinite(item.unit_price_cents) ||
+        !item.product
+      ) {
+        return false;
+      }
+      if (tenantId && item.product.tenant_id && item.product.tenant_id !== tenantId) {
+        return false;
+      }
+      return true;
+    });
+  } catch {
+    return [];
+  }
+}
 
+export const CartProvider: React.FC<CartProviderProps> = ({ tenantId, children }) => {
+  const storageKey = useMemo(() => getStorageKey(tenantId), [tenantId]);
+  const [cart, setCart] = useState<CartItem[]>(() => readCartFromStorage(storageKey, tenantId));
   const [isCartOpen, setIsCartOpen] = useState(false);
 
+  // Tenant almashganda faqat shu tenantning savatini yuklaydi va drawer'ni yopadi
   useEffect(() => {
+    setCart(readCartFromStorage(storageKey, tenantId));
+    setIsCartOpen(false);
+  }, [storageKey, tenantId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(cart));
+      localStorage.setItem(storageKey, JSON.stringify(cart));
     } catch {
       // Ignore storage quota errors
     }
-  }, [cart]);
+  }, [cart, storageKey]);
 
-  const addToCart = (product: Product, quantity = 1) => {
-    if (!Number.isFinite(quantity) || quantity <= 0) return;
-    if (typeof product.stock_quantity === 'number' && product.stock_quantity <= 0) return;
+  const addToCart = useCallback(
+    (product: Product, quantity = 1) => {
+      if (!Number.isFinite(quantity) || quantity <= 0) return;
+      if (tenantId && product.tenant_id && product.tenant_id !== tenantId) return;
+      if (typeof product.stock_quantity === 'number' && product.stock_quantity <= 0) return;
 
-    setCart((prev) => {
-      const existingIndex = prev.findIndex((item) => item.product_id === product.id);
-      if (existingIndex > -1) {
-        const currentItem = prev[existingIndex];
-        const nextQty = clampToStock(currentItem.quantity + quantity, product.stock_quantity);
-        if (nextQty <= 0) {
-          return prev.filter((item) => item.product_id !== product.id);
+      setCart((prev) => {
+        const existingIndex = prev.findIndex((item) => item.product_id === product.id);
+        if (existingIndex > -1) {
+          const currentItem = prev[existingIndex];
+          const nextQty = clampToStock(currentItem.quantity + quantity, product.stock_quantity);
+          if (nextQty <= 0) {
+            return prev.filter((item) => item.product_id !== product.id);
+          }
+
+          const updated = [...prev];
+          updated[existingIndex] = {
+            ...currentItem,
+            quantity: nextQty,
+            unit_price_cents: product.price_cents,
+            product,
+          };
+          return updated;
         }
 
-        const updated = [...prev];
-        updated[existingIndex] = {
-          ...currentItem,
-          quantity: nextQty,
-          unit_price_cents: product.price_cents,
-          product,
-        };
-        return updated;
-      }
+        const initialQty = clampToStock(quantity, product.stock_quantity);
+        if (initialQty <= 0) return prev;
 
-      const initialQty = clampToStock(quantity, product.stock_quantity);
-      if (initialQty <= 0) return prev;
+        return [
+          ...prev,
+          {
+            id: `cart_${product.id}_${Date.now()}`,
+            product_id: product.id,
+            quantity: initialQty,
+            unit_price_cents: product.price_cents,
+            product,
+          },
+        ];
+      });
+    },
+    [tenantId]
+  );
 
-      return [
-        ...prev,
-        {
-          id: `cart_${product.id}_${Date.now()}`,
-          product_id: product.id,
-          quantity: initialQty,
-          unit_price_cents: product.price_cents,
-          product,
-        },
-      ];
-    });
-  };
-
-  const removeFromCart = (productId: string) => {
+  const removeFromCart = useCallback((productId: string) => {
     setCart((prev) => prev.filter((item) => item.product_id !== productId));
-  };
+  }, []);
 
-  const updateQuantity = (productId: string, quantity: number) => {
+  const updateQuantity = useCallback((productId: string, quantity: number) => {
     if (!Number.isFinite(quantity) || quantity <= 0) {
-      removeFromCart(productId);
+      setCart((prev) => prev.filter((item) => item.product_id !== productId));
       return;
     }
 
@@ -127,11 +160,32 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
         .filter((item): item is CartItem => item !== null)
     );
-  };
+  }, []);
 
-  const clearCart = () => {
+  // Katalog yangilanganda savatdagi narx va stock qiymatlarini sinxronlaydi
+  const syncCartWithProducts = useCallback((products: Product[]) => {
+    const byId = new Map(products.map((p) => [p.id, p]));
+    setCart((prev) =>
+      prev
+        .map((item) => {
+          const fresh = byId.get(item.product_id);
+          if (!fresh || fresh.is_active === false) return null;
+          const nextQty = clampToStock(item.quantity, fresh.stock_quantity);
+          if (nextQty <= 0) return null;
+          return {
+            ...item,
+            quantity: nextQty,
+            unit_price_cents: fresh.price_cents,
+            product: fresh,
+          };
+        })
+        .filter((item): item is CartItem => item !== null)
+    );
+  }, []);
+
+  const clearCart = useCallback(() => {
     setCart([]);
-  };
+  }, []);
 
   const totalItems = useMemo(
     () => cart.reduce((sum, item) => sum + item.quantity, 0),
@@ -150,6 +204,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         addToCart,
         removeFromCart,
         updateQuantity,
+        syncCartWithProducts,
         clearCart,
         totalItems,
         subtotalCents,
