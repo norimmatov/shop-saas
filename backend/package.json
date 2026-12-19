@@ -10,7 +10,6 @@
     "dev": "tsx watch src/index.ts"
   },
   "dependencies": {
-    "@types/express-rate-limit": "^1.4.0",
     "@types/multer": "^2.3.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
